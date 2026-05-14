@@ -366,6 +366,8 @@ class MSecretWindow(QMainWindow):
         br = QHBoxLayout(); br.addStretch()
         br.addWidget(QPushButton("  加 密  ", objectName="encryptBtn",
             clicked=self._on_encrypt_file))
+        br.addWidget(QPushButton("  预 览  ", toolTip="解密后在窗口中查看内容，不写入文件",
+            clicked=self._on_preview_file))
         br.addWidget(QPushButton("  解 密  ", objectName="decryptBtn",
             clicked=self._on_decrypt_file))
         layout.addLayout(br)
@@ -690,6 +692,36 @@ class MSecretWindow(QMainWindow):
             QMessageBox.critical(self, "错误", f"解密失败:\n{e}")
             self._log(f"[错误] 解密失败: {e}")
 
+    def _on_preview_file(self):
+        """解密预览 — 不落盘，仅显示内容。"""
+        p = self._f_path.text()
+        if not p: return QMessageBox.warning(self, "提示", "请先选择文件。")
+        pwd_mode = self._f_mode_pwd.isChecked()
+
+        try:
+            enc = disguise.auto_detect(p)
+            if pwd_mode:
+                pw = self._f_pwd.text()
+                if not pw: return QMessageBox.warning(self, "提示", "请输入密码。")
+                pt = crypto.decrypt_bytes_password(enc, pw)
+            else:
+                if not self.private_key_pem:
+                    return QMessageBox.warning(self, "提示", "请先在「密钥管理」中生成或加载私钥。")
+                pt = crypto.decrypt_bytes_rsa(enc, self.private_key_pem)
+
+            self._log(f"[成功] 预览: {os.path.basename(p)} — 密钥匹配")
+            self._status("● 预览就绪", "#a6e3a1")
+            dlg = PreviewDialog(self, os.path.basename(p), pt)
+            dlg.show()
+        except crypto.AttemptsExhaustedError:
+            self._log(f"[错误] 文件自毁: {p}")
+            self._status("● 文件已销毁", "#f38ba8")
+            QMessageBox.critical(self, "文件已销毁", f"解密尝试次数已耗尽!\n\n{p}")
+        except Exception as e:
+            self._log(f"[错误] 预览失败: {e}")
+            self._status("● 密钥不匹配", "#f38ba8")
+            QMessageBox.warning(self, "密钥不匹配", f"解密失败，密钥不匹配。\n\n{e}")
+
     # ================================================================
     # 文件夹加解密 —
     # ================================================================
@@ -848,6 +880,69 @@ class MSecretWindow(QMainWindow):
             self._log(f"[成功] {action}完成。")
             self._status(f"● {action}完成", "#a6e3a1")
             QMessageBox.information(self, "完成", f"{action}完成。")
+
+
+# ---------- 入口 ----------
+
+# ---------- 预览对话框 ----------
+
+class PreviewDialog(QMainWindow):
+    """解密预览窗口 — 只读，不落盘。"""
+
+    def __init__(self, parent, title: str, data: bytes):
+        super().__init__(parent)
+        self.setWindowTitle(f"预览 — {title}")
+        self.resize(720, 520)
+        self.setMinimumSize(480, 320)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+
+        cw = QWidget()
+        self.setCentralWidget(cw)
+        layout = QVBoxLayout(cw)
+        layout.setContentsMargins(8, 8, 8, 8)
+
+        # 信息栏
+        info = QHBoxLayout()
+        info.addWidget(QLabel(f"文件大小: {len(data):,} 字节"))
+        # 检测是否可读文本
+        try:
+            text = data.decode("utf-8")
+            is_text = True
+            info.addWidget(QLabel("  |  类型: UTF-8 文本", objectName="hintLabel"))
+        except UnicodeDecodeError:
+            is_text = False
+            info.addWidget(QLabel("  |  类型: 二进制", objectName="hintLabel"))
+        info.addStretch()
+        layout.addLayout(info)
+
+        self._text = QPlainTextEdit()
+        self._text.setReadOnly(True)
+        font = QFont("Consolas", 11)
+        self._text.setFont(font)
+
+        if is_text:
+            self._text.setPlainText(text)
+        else:
+            # hex dump: 每行 16 字节
+            lines = []
+            for i in range(0, min(len(data), 65536), 16):  # 最多显示 64KB
+                chunk = data[i:i+16]
+                hex_part = " ".join(f"{b:02x}" for b in chunk)
+                ascii_part = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+                lines.append(f"{i:08x}  {hex_part:<48s}  {ascii_part}")
+            if len(data) > 65536:
+                lines.append(f"\n... 截断显示 64KB / {len(data):,} 字节")
+            self._text.setPlainText("\n".join(lines))
+
+        layout.addWidget(self._text)
+
+        # 关闭按钮
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_row.addWidget(QPushButton("关闭", clicked=self.close))
+        layout.addLayout(btn_row)
+
+        self.setStyleSheet(QSS)
 
 
 # ---------- 入口 ----------
