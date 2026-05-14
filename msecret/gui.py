@@ -4,8 +4,8 @@ import os
 import tempfile
 import time
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QPalette
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFrame, QGroupBox,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
@@ -693,7 +693,7 @@ class MSecretWindow(QMainWindow):
             self._log(f"[错误] 解密失败: {e}")
 
     def _on_preview_file(self):
-        """解密预览 — 不落盘，仅显示内容。"""
+        """解密预览 — 写入临时文件，用系统默认程序打开。"""
         p = self._f_path.text()
         if not p: return QMessageBox.warning(self, "提示", "请先选择文件。")
         pwd_mode = self._f_mode_pwd.isChecked()
@@ -709,10 +709,22 @@ class MSecretWindow(QMainWindow):
                     return QMessageBox.warning(self, "提示", "请先在「密钥管理」中生成或加载私钥。")
                 pt = crypto.decrypt_bytes_rsa(enc, self.private_key_pem)
 
-            self._log(f"[成功] 预览: {os.path.basename(p)} — 密钥匹配")
+            # 写入临时文件，用原始文件名（去掉 .mse 或伪装后缀）
+            base = os.path.basename(p)
+            if base.endswith(".mse"):
+                base = base[:-4]
+            # 去掉伪装可能添加的额外后缀
+            for sfx in [".txt", ".png", ".zip", ".jpg"]:
+                if base.endswith(sfx) and not p.endswith(sfx):
+                    base = base[:-len(sfx)]
+            tmp_dir = os.path.join(tempfile.gettempdir(), "msecret_preview")
+            os.makedirs(tmp_dir, exist_ok=True)
+            tmp_path = os.path.join(tmp_dir, base)
+            with open(tmp_path, "wb") as f: f.write(pt)
+
+            self._log(f"[成功] 预览: {os.path.basename(p)} → 临时文件已打开")
             self._status("● 预览就绪", "#a6e3a1")
-            dlg = PreviewDialog(self, os.path.basename(p), pt)
-            dlg.show()
+            QDesktopServices.openUrl(QUrl.fromLocalFile(tmp_path))
         except crypto.AttemptsExhaustedError:
             self._log(f"[错误] 文件自毁: {p}")
             self._status("● 文件已销毁", "#f38ba8")
@@ -883,67 +895,6 @@ class MSecretWindow(QMainWindow):
 
 
 # ---------- 入口 ----------
-
-# ---------- 预览对话框 ----------
-
-class PreviewDialog(QMainWindow):
-    """解密预览窗口 — 只读，不落盘。"""
-
-    def __init__(self, parent, title: str, data: bytes):
-        super().__init__(parent)
-        self.setWindowTitle(f"预览 — {title}")
-        self.resize(720, 520)
-        self.setMinimumSize(480, 320)
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-
-        cw = QWidget()
-        self.setCentralWidget(cw)
-        layout = QVBoxLayout(cw)
-        layout.setContentsMargins(8, 8, 8, 8)
-
-        # 信息栏
-        info = QHBoxLayout()
-        info.addWidget(QLabel(f"文件大小: {len(data):,} 字节"))
-        # 检测是否可读文本
-        try:
-            text = data.decode("utf-8")
-            is_text = True
-            info.addWidget(QLabel("  |  类型: UTF-8 文本", objectName="hintLabel"))
-        except UnicodeDecodeError:
-            is_text = False
-            info.addWidget(QLabel("  |  类型: 二进制", objectName="hintLabel"))
-        info.addStretch()
-        layout.addLayout(info)
-
-        self._text = QPlainTextEdit()
-        self._text.setReadOnly(True)
-        font = QFont("Consolas", 11)
-        self._text.setFont(font)
-
-        if is_text:
-            self._text.setPlainText(text)
-        else:
-            # hex dump: 每行 16 字节
-            lines = []
-            for i in range(0, min(len(data), 65536), 16):  # 最多显示 64KB
-                chunk = data[i:i+16]
-                hex_part = " ".join(f"{b:02x}" for b in chunk)
-                ascii_part = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
-                lines.append(f"{i:08x}  {hex_part:<48s}  {ascii_part}")
-            if len(data) > 65536:
-                lines.append(f"\n... 截断显示 64KB / {len(data):,} 字节")
-            self._text.setPlainText("\n".join(lines))
-
-        layout.addWidget(self._text)
-
-        # 关闭按钮
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        btn_row.addWidget(QPushButton("关闭", clicked=self.close))
-        layout.addLayout(btn_row)
-
-        self.setStyleSheet(QSS)
-
 
 # ---------- 入口 ----------
 
