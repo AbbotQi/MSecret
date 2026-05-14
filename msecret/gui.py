@@ -6,8 +6,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QSettings
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QPalette, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGroupBox,
-    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
+    QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QRadioButton, QSizePolicy, QSpinBox, QStatusBar,
     QTabWidget, QVBoxLayout, QWidget,
@@ -94,7 +94,7 @@ class MSecretWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("MSecret — 文件加解密工具")
         self.resize(920, 740)
-        self.setMinimumSize(820, 600)
+        self.setMinimumSize(820, 680)
         self.setAcceptDrops(True)  # 拖拽支持
 
         self.private_key_pem: bytes | None = None
@@ -214,10 +214,9 @@ class MSecretWindow(QMainWindow):
 
     def _build_key_tab(self):
         page = QWidget(); layout = QVBoxLayout(page); layout.setSpacing(8)
-        cols = QHBoxLayout(); cols.setSpacing(8)
+        grid = QGridLayout(); grid.setSpacing(8)
 
         gen = QGroupBox("生成密钥对")
-        gen.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         g1 = QVBoxLayout(gen)
         g1.addWidget(QPushButton("生成 RSA-4096 密钥对", toolTip="生成新的 RSA 密钥对",
             clicked=self._on_generate_keys))
@@ -228,10 +227,9 @@ class MSecretWindow(QMainWindow):
         self._key_prog = QProgressBar(); self._key_prog.setRange(0, 0)
         self._key_prog.setVisible(False); self._key_prog.setFixedHeight(6)
         g1.addWidget(self._key_prog); g1.addStretch()
-        cols.addWidget(gen, 1)
+        grid.addWidget(gen, 0, 0)
 
         save = QGroupBox("保存密钥")
-        save.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         g2 = QVBoxLayout(save)
         g2.addWidget(QPushButton("保存私钥", toolTip="导出私钥 PEM 文件", clicked=self._on_save_private))
         g2.addWidget(QPushButton("保存公钥", toolTip="导出公钥 PEM 文件", clicked=self._on_save_public))
@@ -239,10 +237,9 @@ class MSecretWindow(QMainWindow):
         self._key_pwd = QLineEdit(); self._key_pwd.setEchoMode(QLineEdit.EchoMode.Password)
         self._key_pwd.setPlaceholderText("留空则不加密私钥")
         g2.addWidget(self._key_pwd); g2.addStretch()
-        cols.addWidget(save, 1)
+        grid.addWidget(save, 0, 1)
 
         load = QGroupBox("加载密钥")
-        load.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         g3 = QVBoxLayout(load)
         g3.addWidget(QPushButton("加载私钥", toolTip="从 PEM 文件加载私钥", clicked=self._on_load_private))
         g3.addWidget(QPushButton("加载公钥", toolTip="从 PEM 文件加载公钥", clicked=self._on_load_public))
@@ -250,9 +247,10 @@ class MSecretWindow(QMainWindow):
         self._key_status = QLabel('<span style="color:#6c7086">○ 私钥</span>  '
                                   '<span style="color:#6c7086">○ 公钥</span>')
         g3.addWidget(self._key_status); g3.addStretch()
-        cols.addWidget(load, 1)
+        grid.addWidget(load, 0, 2)
 
-        layout.addLayout(cols); layout.addStretch()
+        grid.setColumnStretch(0, 1); grid.setColumnStretch(1, 1); grid.setColumnStretch(2, 1)
+        layout.addLayout(grid); layout.addStretch()
         return page
 
     # ================================================================
