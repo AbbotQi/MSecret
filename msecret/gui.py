@@ -258,10 +258,9 @@ class MSecretWindow(QMainWindow):
     # ================================================================
 
     def _build_file_tab(self):
-        page = QWidget(); layout = QVBoxLayout(page); layout.setSpacing(6)
+        page = QWidget(); layout = QVBoxLayout(page); layout.setSpacing(4)
 
-        # 模式横幅
-        banner = QFrame(objectName="banner"); banner.setFixedHeight(40)
+        banner = QFrame(objectName="banner"); banner.setFixedHeight(36)
         bl = QHBoxLayout(banner); bl.setContentsMargins(12, 0, 12, 0)
         self._f_mode_pwd = QRadioButton("密码模式"); self._f_mode_pwd.setChecked(True)
         self._f_mode_rsa = QRadioButton("RSA 密钥模式")
@@ -271,56 +270,54 @@ class MSecretWindow(QMainWindow):
 
         # 文件路径
         fg = QGroupBox("文件操作")
-        fl = QVBoxLayout(fg); fl.setSpacing(6)
+        fl = QVBoxLayout(fg); fl.setSpacing(4)
         fr = QHBoxLayout()
         self._f_path = QLineEdit(); self._f_path.setPlaceholderText("选择文件或直接拖入...")
         fr.addWidget(self._f_path, 1)
-        fr.addWidget(QPushButton("浏览 (Ctrl+O)", clicked=self._on_browse_file))
+        fr.addWidget(QPushButton("浏览", clicked=self._on_browse_file))
         fl.addLayout(fr)
         self._f_out = _phint(""); fl.addWidget(self._f_out)
         layout.addWidget(fg)
 
-        # 密码
-        self._f_pwd_card = QGroupBox("密码与安全设置")
-        pc = QVBoxLayout(self._f_pwd_card); pc.setSpacing(6)
-        pr = QHBoxLayout(); pr.addWidget(QLabel("密码:"))
+        # 密码 + 安全 + 伪装 合并卡片
+        self._f_pwd_card = QGroupBox("加密设置")
+        gl = QVBoxLayout(self._f_pwd_card); gl.setSpacing(4)
+
+        # 密码行: 密码 | 确认密码 | 强度
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("密码:"))
         self._f_pwd = QLineEdit(); self._f_pwd.setEchoMode(QLineEdit.EchoMode.Password)
-        self._f_pwd.setPlaceholderText("输入密码")
+        self._f_pwd.setPlaceholderText("输入密码"); self._f_pwd.setMinimumWidth(140)
         self._f_pwd.textChanged.connect(lambda: self._up_pw("file"))
-        pr.addWidget(self._f_pwd, 1)
-        self._f_pw_bar = QProgressBar(); self._f_pw_bar.setRange(0, 5)
-        self._f_pw_bar.setFixedWidth(80); self._f_pw_bar.setFixedHeight(8); self._f_pw_bar.setTextVisible(False)
-        pr.addWidget(self._f_pw_bar)
-        self._f_pw_lbl = _hint(""); pr.addWidget(self._f_pw_lbl); pr.addWidget(QLabel("强度"))
-        pc.addLayout(pr)
-
-        # 确认密码 (加密时校验)
-        cr = QHBoxLayout(); cr.addWidget(QLabel("确认密码:"))
+        r1.addWidget(self._f_pwd)
+        r1.addWidget(QLabel("确认:"))
         self._f_pwd2 = QLineEdit(); self._f_pwd2.setEchoMode(QLineEdit.EchoMode.Password)
-        self._f_pwd2.setPlaceholderText("再次输入确认")
-        self._f_pwd2.setStyleSheet("QLineEdit { border-color: #45475a; }")
-        cr.addWidget(self._f_pwd2, 1)
-        pc.addLayout(cr)
+        self._f_pwd2.setPlaceholderText("再次输入"); self._f_pwd2.setMinimumWidth(140)
+        r1.addWidget(self._f_pwd2)
+        self._f_pw_bar = QProgressBar(); self._f_pw_bar.setRange(0, 5)
+        self._f_pw_bar.setFixedWidth(70); self._f_pw_bar.setFixedHeight(8); self._f_pw_bar.setTextVisible(False)
+        r1.addWidget(self._f_pw_bar)
+        self._f_pw_lbl = _hint(""); r1.addWidget(self._f_pw_lbl)
+        gl.addLayout(r1)
 
-        ar = QHBoxLayout(); ar.addWidget(QLabel("尝试次数:"))
-        self._f_att = QSpinBox(); self._f_att.setRange(0, 255)
-        self._f_att.setToolTip("0=无限；设为 3 则输错 3 次后文件自毁")
-        ar.addWidget(self._f_att); ar.addWidget(QLabel("(0=无限)", objectName="hintLabel"))
-        self._f_shred = QCheckBox("加密后安全删除原文件")
+        # 设置行: 尝试次数 | 伪装 | 擦除
+        r2 = QHBoxLayout()
+        r2.addWidget(QLabel("尝试:"))
+        self._f_att = QSpinBox(); self._f_att.setRange(0, 255); self._f_att.setMaximumWidth(60)
+        self._f_att.setToolTip("0=无限；设 N 则输错 N 次后文件自毁")
+        r2.addWidget(self._f_att)
+        r2.addWidget(QLabel("伪装:"))
+        self._f_dis = QComboBox(); self._f_dis.addItems([m["name"] for m in disguise.get_methods().values()])
+        self._f_dis.currentTextChanged.connect(self._on_file_dis_change)
+        r2.addWidget(self._f_dis)
+        self._f_shred = QCheckBox("擦除原文件")
         self._f_shred.setToolTip("加密成功后用随机数据覆写并删除原始文件")
-        ar.addSpacing(20); ar.addWidget(self._f_shred); ar.addStretch()
-        pc.addLayout(ar)
+        r2.addWidget(self._f_shred)
+        r2.addStretch()
+        gl.addLayout(r2)
         layout.addWidget(self._f_pwd_card)
 
-        # 伪装
-        dg = QGroupBox("伪装方式")
-        dl = QHBoxLayout(dg); dl.addWidget(QLabel("输出格式:"))
-        self._f_dis = QComboBox(); self._f_dis.addItems([m["name"] for m in disguise.get_methods().values()])
-        self._f_dis.setToolTip("将加密文件伪装成常见格式以提高隐蔽性")
-        self._f_dis.currentTextChanged.connect(self._on_file_dis_change)
-        dl.addWidget(self._f_dis); dl.addStretch()
-        layout.addWidget(dg)
-
+        # 载体 (伪装时显示)
         self._f_carrier_card = QWidget()
         cr2 = QHBoxLayout(self._f_carrier_card); cr2.setContentsMargins(0, 0, 0, 0)
         self._f_carrier = QLineEdit(); self._f_carrier.setPlaceholderText("载体文件路径...")
@@ -331,12 +328,9 @@ class MSecretWindow(QMainWindow):
 
         # 按钮
         br = QHBoxLayout(); br.addStretch()
-        br.addWidget(QPushButton("  加 密  (Ctrl+E)  ", objectName="encryptBtn",
-            clicked=self._on_encrypt_file))
-        br.addWidget(QPushButton("  预 览  (Ctrl+P)  ",
-            clicked=self._on_preview_file))
-        br.addWidget(QPushButton("  解 密  (Ctrl+D)  ", objectName="decryptBtn",
-            clicked=self._on_decrypt_file))
+        br.addWidget(QPushButton("  加 密  ", objectName="encryptBtn", clicked=self._on_encrypt_file))
+        br.addWidget(QPushButton("  预 览  ", clicked=self._on_preview_file))
+        br.addWidget(QPushButton("  解 密  ", objectName="decryptBtn", clicked=self._on_decrypt_file))
         layout.addLayout(br); layout.addStretch()
         return page
 
@@ -345,9 +339,9 @@ class MSecretWindow(QMainWindow):
     # ================================================================
 
     def _build_folder_tab(self):
-        page = QWidget(); layout = QVBoxLayout(page); layout.setSpacing(6)
+        page = QWidget(); layout = QVBoxLayout(page); layout.setSpacing(4)
 
-        banner = QFrame(objectName="banner"); banner.setFixedHeight(40)
+        banner = QFrame(objectName="banner"); banner.setFixedHeight(36)
         bl = QHBoxLayout(banner); bl.setContentsMargins(12, 0, 12, 0)
         self._d_mode_pwd = QRadioButton("密码模式"); self._d_mode_pwd.setChecked(True)
         self._d_mode_rsa = QRadioButton("RSA 密钥模式")
@@ -359,8 +353,9 @@ class MSecretWindow(QMainWindow):
         bl.addWidget(self._d_pack_per); bl.addWidget(self._d_pack_single); bl.addStretch()
         layout.addWidget(banner)
 
+        # 路径
         pg = QGroupBox("路径设置")
-        pl = QVBoxLayout(pg); pl.setSpacing(6)
+        pl = QVBoxLayout(pg); pl.setSpacing(4)
         sr = QHBoxLayout()
         self._d_src = QLineEdit(); self._d_src.setPlaceholderText("源文件夹 (支持拖入)...")
         sr.addWidget(self._d_src, 1)
@@ -375,42 +370,43 @@ class MSecretWindow(QMainWindow):
         pl.addLayout(dr)
         layout.addWidget(pg)
 
-        self._d_pwd_card = QGroupBox("密码与安全设置")
-        pc = QVBoxLayout(self._d_pwd_card); pc.setSpacing(6)
-        pr = QHBoxLayout(); pr.addWidget(QLabel("密码:"))
+        # 密码 + 安全 + 伪装 合并
+        self._d_pwd_card = QGroupBox("加密设置")
+        pc = QVBoxLayout(self._d_pwd_card); pc.setSpacing(4)
+
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("密码:"))
         self._d_pwd = QLineEdit(); self._d_pwd.setEchoMode(QLineEdit.EchoMode.Password)
-        self._d_pwd.setPlaceholderText("输入密码")
+        self._d_pwd.setPlaceholderText("输入密码"); self._d_pwd.setMinimumWidth(140)
         self._d_pwd.textChanged.connect(lambda: self._up_pw("folder"))
-        pr.addWidget(self._d_pwd, 1)
-        self._d_pw_bar = QProgressBar(); self._d_pw_bar.setRange(0, 5)
-        self._d_pw_bar.setFixedWidth(80); self._d_pw_bar.setFixedHeight(8); self._d_pw_bar.setTextVisible(False)
-        pr.addWidget(self._d_pw_bar)
-        self._d_pw_lbl = _hint(""); pr.addWidget(self._d_pw_lbl); pr.addWidget(QLabel("强度"))
-        pc.addLayout(pr)
-        cr = QHBoxLayout(); cr.addWidget(QLabel("确认密码:"))
+        r1.addWidget(self._d_pwd)
+        r1.addWidget(QLabel("确认:"))
         self._d_pwd2 = QLineEdit(); self._d_pwd2.setEchoMode(QLineEdit.EchoMode.Password)
-        self._d_pwd2.setPlaceholderText("再次输入确认")
-        cr.addWidget(self._d_pwd2, 1); pc.addLayout(cr)
-        ar = QHBoxLayout(); ar.addWidget(QLabel("尝试次数:"))
-        self._d_att = QSpinBox(); self._d_att.setRange(0, 255)
-        ar.addWidget(self._d_att); ar.addWidget(QLabel("(0=无限)", objectName="hintLabel"))
-        self._d_shred = QCheckBox("加密后安全删除原文件")
-        ar.addSpacing(20); ar.addWidget(self._d_shred); ar.addStretch()
-        pc.addLayout(ar)
+        self._d_pwd2.setPlaceholderText("再次输入"); self._d_pwd2.setMinimumWidth(140)
+        r1.addWidget(self._d_pwd2)
+        self._d_pw_bar = QProgressBar(); self._d_pw_bar.setRange(0, 5)
+        self._d_pw_bar.setFixedWidth(70); self._d_pw_bar.setFixedHeight(8); self._d_pw_bar.setTextVisible(False)
+        r1.addWidget(self._d_pw_bar)
+        self._d_pw_lbl = _hint(""); r1.addWidget(self._d_pw_lbl)
+        pc.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        r2.addWidget(QLabel("尝试:"))
+        self._d_att = QSpinBox(); self._d_att.setRange(0, 255); self._d_att.setMaximumWidth(60)
+        r2.addWidget(self._d_att)
+        r2.addWidget(QLabel("伪装:"))
+        self._d_dis = QComboBox(); self._d_dis.addItems([m["name"] for m in disguise.get_methods().values()])
+        r2.addWidget(self._d_dis)
+        self._d_shred = QCheckBox("擦除原文件")
+        r2.addWidget(self._d_shred)
+        r2.addStretch()
+        pc.addLayout(r2)
         layout.addWidget(self._d_pwd_card)
 
-        dg = QGroupBox("伪装方式")
-        dl = QHBoxLayout(dg); dl.addWidget(QLabel("输出格式:"))
-        self._d_dis = QComboBox(); self._d_dis.addItems([m["name"] for m in disguise.get_methods().values()])
-        dl.addWidget(self._d_dis); dl.addStretch()
-        layout.addWidget(dg)
-
         br = QHBoxLayout(); br.addStretch()
-        br.addWidget(QPushButton("  加密文件夹  ", objectName="encryptBtn",
-            clicked=self._on_encrypt_folder))
+        br.addWidget(QPushButton("  加密文件夹  ", objectName="encryptBtn", clicked=self._on_encrypt_folder))
         br.addWidget(QPushButton("  预 览  ", clicked=self._on_preview_folder))
-        br.addWidget(QPushButton("  解密文件夹  ", objectName="decryptBtn",
-            clicked=self._on_decrypt_folder))
+        br.addWidget(QPushButton("  解密文件夹  ", objectName="decryptBtn", clicked=self._on_decrypt_folder))
         layout.addLayout(br)
 
         pr2 = QHBoxLayout()
