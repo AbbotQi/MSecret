@@ -1,4 +1,4 @@
-"""MSecret GUI — 基于 Tkinter 的加解密图形界面。
+"""MSecret GUI — 基于 PySide6 Qt 的加解密图形界面。
 
 三个标签页:
 - 密钥管理: 生成/保存/加载 RSA 密钥对
@@ -7,436 +7,604 @@
 """
 
 import os
-import queue
-import threading
+import tempfile
 import time
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+
+from PySide6.QtCore import Qt, QThread, Signal, QTimer
+from PySide6.QtGui import QAction, QColor, QFont, QPalette
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QRadioButton,
+    QSizePolicy,
+    QSpinBox,
+    QStatusBar,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 from msecret import crypto, disguise, key_manager
 
-# ---------- 主题配色 ----------
+# ---------- QSS 深色主题 ----------
 
-CLR = {
-    "bg": "#1e1e2e",
-    "surface": "#262637",
-    "surface2": "#2e2e42",
-    "fg": "#cdd6f4",
-    "fg_dim": "#9399b2",
-    "accent": "#89b4fa",
-    "accent_hover": "#b4d0fb",
-    "success": "#a6e3a1",
-    "warn": "#fab387",
-    "error": "#f38ba8",
-    "border": "#45475a",
+QSS = """
+QMainWindow, QWidget {
+    background-color: #1e1e2e;
+    color: #cdd6f4;
+    font-family: "Microsoft YaHei";
+    font-size: 13px;
 }
+QTabWidget::pane {
+    border: 1px solid #45475a;
+    background: #1e1e2e;
+    margin-top: -1px;
+}
+QTabBar::tab {
+    background: #2e2e42;
+    color: #cdd6f4;
+    padding: 10px 22px;
+    border: 1px solid #45475a;
+    border-bottom: none;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    margin-right: 2px;
+    font-weight: bold;
+}
+QTabBar::tab:selected {
+    background: #89b4fa;
+    color: #1e1e2e;
+}
+QTabBar::tab:hover:!selected {
+    background: #3e3e56;
+}
+QGroupBox {
+    border: 1px solid #45475a;
+    border-radius: 8px;
+    margin-top: 14px;
+    padding-top: 18px;
+    font-weight: bold;
+    color: #cdd6f4;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 12px;
+    padding: 0 6px;
+}
+QPushButton {
+    background: #3e3e56;
+    color: #cdd6f4;
+    border: 1px solid #45475a;
+    border-radius: 6px;
+    padding: 7px 18px;
+    min-width: 72px;
+    font-weight: bold;
+}
+QPushButton:hover {
+    background: #89b4fa;
+    color: #1e1e2e;
+    border-color: #89b4fa;
+}
+QPushButton:pressed {
+    background: #74a8f0;
+}
+QPushButton#encryptBtn {
+    background: #89b4fa;
+    color: #1e1e2e;
+    padding: 9px 24px;
+    font-size: 14px;
+}
+QPushButton#encryptBtn:hover {
+    background: #b4d0fb;
+}
+QPushButton#decryptBtn {
+    background: #f38ba8;
+    color: #1e1e2e;
+    padding: 9px 24px;
+    font-size: 14px;
+}
+QPushButton#decryptBtn:hover {
+    background: #f5a0b5;
+}
+QLineEdit {
+    background: #262637;
+    color: #cdd6f4;
+    border: 1px solid #45475a;
+    border-radius: 6px;
+    padding: 7px 10px;
+    selection-background-color: #89b4fa;
+}
+QLineEdit:focus {
+    border-color: #89b4fa;
+}
+QComboBox {
+    background: #262637;
+    color: #cdd6f4;
+    border: 1px solid #45475a;
+    border-radius: 6px;
+    padding: 6px 10px;
+    min-width: 140px;
+}
+QComboBox:hover {
+    border-color: #89b4fa;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 24px;
+}
+QComboBox QAbstractItemView {
+    background: #2e2e42;
+    color: #cdd6f4;
+    selection-background-color: #89b4fa;
+    selection-color: #1e1e2e;
+}
+QSpinBox {
+    background: #262637;
+    color: #cdd6f4;
+    border: 1px solid #45475a;
+    border-radius: 6px;
+    padding: 5px 8px;
+}
+QRadioButton {
+    spacing: 8px;
+    color: #cdd6f4;
+}
+QRadioButton::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 8px;
+}
+QRadioButton::indicator:unchecked {
+    background: #3e3e56;
+    border: 2px solid #45475a;
+}
+QRadioButton::indicator:checked {
+    background: #89b4fa;
+    border: 2px solid #89b4fa;
+}
+QProgressBar {
+    background: #262637;
+    border: 1px solid #45475a;
+    border-radius: 6px;
+    height: 12px;
+    text-align: center;
+    color: #cdd6f4;
+}
+QProgressBar::chunk {
+    background: #89b4fa;
+    border-radius: 4px;
+}
+QPlainTextEdit {
+    background: #262637;
+    color: #cdd6f4;
+    border: 1px solid #45475a;
+    border-radius: 6px;
+    font-family: "Consolas", "Microsoft YaHei";
+    font-size: 12px;
+}
+QStatusBar {
+    background: #2e2e42;
+    color: #cdd6f4;
+    border-top: 1px solid #45475a;
+}
+QFrame#banner {
+    background: #2e2e42;
+    border-radius: 8px;
+}
+QLabel#titleLabel {
+    font-size: 18px;
+    font-weight: bold;
+    color: #89b4fa;
+}
+QLabel#subtitleLabel {
+    font-size: 12px;
+    color: #9399b2;
+}
+QLabel#hintLabel {
+    font-size: 12px;
+    color: #9399b2;
+}
+QLabel#carrierLabel {
+    font-size: 12px;
+    color: #fab387;
+}
+"""
 
-FONT = ("Microsoft YaHei", 10)
-FONT_BOLD = ("Microsoft YaHei", 10, "bold")
-FONT_SMALL = ("Microsoft YaHei", 9)
-FONT_TITLE = ("Microsoft YaHei", 12, "bold")
 
-PAD = {"padx": 10, "pady": 6}
-PAD_SM = {"padx": 6, "pady": 3}
+# ---------- 后台工作线程 ----------
 
-# ---------- 工具 ----------
+class WorkerThread(QThread):
+    progress = Signal(int, int)
+    finished = Signal(object)
+    error_occurred = Signal(str)
 
-def _timestamp() -> str:
-    return time.strftime("%H:%M:%S")
+    def __init__(self, task_fn, parent=None):
+        super().__init__(parent)
+        self._task_fn = task_fn
+
+    def run(self):
+        try:
+            result = self._task_fn(lambda c, t: self.progress.emit(c, t))
+            self.finished.emit(result)
+        except Exception as e:
+            self.error_occurred.emit(str(e))
 
 
-# ---------- 主应用 ----------
+# ---------- 主窗口 ----------
 
-class MSecretApp:
-    """主应用窗口。"""
+class MSecretWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("MSecret — 文件加解密工具")
+        self.resize(960, 760)
+        self.setMinimumSize(860, 600)
 
-    def __init__(self, root: tk.Tk) -> None:
-        self.root = root
-        self.root.title("MSecret — 文件加解密工具")
-        self.root.geometry("920x740")
-        self.root.minsize(800, 600)
-        self.root.configure(bg=CLR["bg"])
-
-        # 密钥状态
         self.private_key_pem: bytes | None = None
         self.public_key_pem: bytes | None = None
 
-        # 日志队列
-        self._log_queue: queue.Queue[str] = queue.Queue()
-        # 状态恢复定时器
-        self._status_revert_id: str | None = None
+        self._disguise_name_to_key = {m["name"]: k for k, m in disguise.get_methods().items()}
 
         self._setup_theme()
         self._build_ui()
-        self._poll_log_queue()
-        self._log("[信息]", "MSecret 已启动。")
+        self._log("MSecret 已启动。")
 
     # ================================================================
     # 主题
     # ================================================================
 
-    def _setup_theme(self) -> None:
-        style = ttk.Style()
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass  # 回退默认主题
+    def _setup_theme(self):
+        QApplication.setStyle("Fusion")
+        pal = QApplication.palette()
+        pal.setColor(QPalette.ColorRole.Window, QColor("#1e1e2e"))
+        pal.setColor(QPalette.ColorRole.WindowText, QColor("#cdd6f4"))
+        pal.setColor(QPalette.ColorRole.Base, QColor("#262637"))
+        pal.setColor(QPalette.ColorRole.Text, QColor("#cdd6f4"))
+        pal.setColor(QPalette.ColorRole.Button, QColor("#3e3e56"))
+        pal.setColor(QPalette.ColorRole.ButtonText, QColor("#cdd6f4"))
+        pal.setColor(QPalette.ColorRole.Highlight, QColor("#89b4fa"))
+        pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#1e1e2e"))
+        pal.setColor(QPalette.ColorRole.PlaceholderText, QColor("#6c7086"))
+        QApplication.setPalette(pal)
 
-        # 通用
-        style.configure(".", background=CLR["bg"], foreground=CLR["fg"], font=FONT)
-        style.configure("TFrame", background=CLR["bg"])
-        style.configure("TLabelframe", background=CLR["bg"], foreground=CLR["fg"])
-        style.configure("TLabelframe.Label", background=CLR["bg"], foreground=CLR["fg"], font=FONT_BOLD)
-        style.configure("TLabel", background=CLR["bg"], foreground=CLR["fg"], font=FONT)
+    # ================================================================
+    # UI 骨架
+    # ================================================================
+
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(6)
+
+        # 标题栏
+        banner = QFrame(objectName="banner")
+        banner.setFixedHeight(46)
+        bl = QHBoxLayout(banner)
+        bl.setContentsMargins(16, 0, 16, 0)
+        bl.addWidget(QLabel("MSecret", objectName="titleLabel"))
+        bl.addWidget(QLabel("文件与文件夹加解密工具", objectName="subtitleLabel"))
+        bl.addStretch()
+        root.addWidget(banner)
 
         # Notebook
-        style.configure("TNotebook", background=CLR["bg"], borderwidth=0, tabmargins=[2, 5, 2, 0])
-        style.configure("TNotebook.Tab", background=CLR["surface2"], foreground=CLR["fg"],
-                        padding=[16, 6], font=FONT_BOLD, borderwidth=0)
-        style.map("TNotebook.Tab",
-                  background=[("selected", CLR["accent"]), ("active", CLR["surface"])],
-                  foreground=[("selected", CLR["bg"])])
+        tabs = QTabWidget()
+        tabs.addTab(self._build_key_tab(), "  密钥管理  ")
+        tabs.addTab(self._build_file_tab(), "  文件加解密  ")
+        tabs.addTab(self._build_folder_tab(), "  文件夹加解密  ")
+        root.addWidget(tabs)
 
-        # Button
-        style.configure("TButton", background=CLR["surface2"], foreground=CLR["fg"],
-                        padding=[14, 5], font=FONT, borderwidth=1, relief="flat")
-        style.map("TButton",
-                  background=[("active", CLR["accent"]), ("pressed", CLR["accent"])],
-                  foreground=[("active", CLR["bg"])])
-        # 主操作按钮 (加密/解密)
-        style.configure("Accent.TButton", background=CLR["accent"], foreground=CLR["bg"],
-                        padding=[18, 6], font=FONT_BOLD)
-        style.map("Accent.TButton", background=[("active", CLR["accent_hover"])])
-        # 危险按钮
-        style.configure("Danger.TButton", background=CLR["error"], foreground=CLR["bg"],
-                        padding=[14, 5], font=FONT)
-        style.map("Danger.TButton", background=[("active", "#f5a0b5")])
+        # 日志
+        log_group = QGroupBox("日志")
+        ll = QVBoxLayout(log_group)
+        self._log_text = QPlainTextEdit()
+        self._log_text.setReadOnly(True)
+        self._log_text.setMaximumBlockCount(500)
+        self._log_text.setFixedHeight(110)
+        ll.addWidget(self._log_text)
+        root.addWidget(log_group)
 
-        # Entry
-        style.configure("TEntry", fieldbackground=CLR["surface"], foreground=CLR["fg"],
-                        padding=[8, 4], borderwidth=1, relief="solid")
-        style.map("TEntry", fieldbackground=[("focus", CLR["surface2"])])
-
-        # Radiobutton
-        style.configure("TRadiobutton", background=CLR["bg"], foreground=CLR["fg"], font=FONT)
-        style.map("TRadiobutton", background=[("active", CLR["bg"])])
-
-        # Spinbox
-        style.configure("TSpinbox", fieldbackground=CLR["surface"], foreground=CLR["fg"],
-                        arrowcolor=CLR["fg"], padding=[6, 3])
-
-        # Progressbar
-        style.configure("TProgressbar", background=CLR["accent"], troughcolor=CLR["surface"],
-                        borderwidth=0, thickness=10)
-
-        # Separator
-        style.configure("TSeparator", background=CLR["border"])
-
-        # 全局 tk 控件覆盖
-        self.root.option_add("*Text.Background", CLR["surface"])
-        self.root.option_add("*Text.Foreground", CLR["fg"])
-        self.root.option_add("*Text.Font", FONT)
-        self.root.option_add("*Text.InsertBackground", CLR["fg"])
+        # 状态栏
+        self._status_bar = QStatusBar()
+        self._status_bar.showMessage("● 就绪")
+        self.setStatusBar(self._status_bar)
 
     # ================================================================
-    # UI 搭建 — 骨架
+    # 标签页 1 — 密钥管理 (三栏)
     # ================================================================
 
-    def _build_ui(self) -> None:
-        # 顶部标题栏
-        title_bar = tk.Frame(self.root, bg=CLR["surface"], height=44)
-        title_bar.pack(fill="x")
-        title_bar.pack_propagate(False)
-        tk.Label(title_bar, text="MSecret", font=FONT_TITLE,
-                 bg=CLR["surface"], fg=CLR["accent"]).pack(side="left", padx=16, pady=8)
-        tk.Label(title_bar, text="文件与文件夹加解密工具", font=FONT_SMALL,
-                 bg=CLR["surface"], fg=CLR["fg_dim"]).pack(side="left", pady=10)
+    def _build_key_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(10)
 
-        # Notebook
-        notebook = ttk.Notebook(self.root)
-        notebook.pack(expand=True, fill="both", padx=8, pady=(0, 4))
-
-        key_frame = ttk.Frame(notebook)
-        self._build_key_tab(key_frame)
-        notebook.add(key_frame, text="  密钥管理  ")
-
-        file_frame = ttk.Frame(notebook)
-        self._build_file_tab(file_frame)
-        notebook.add(file_frame, text="  文件加解密  ")
-
-        folder_frame = ttk.Frame(notebook)
-        self._build_folder_tab(folder_frame)
-        notebook.add(folder_frame, text="  文件夹加解密  ")
-
-        # 底部: 日志 + 状态栏
-        bottom = ttk.Frame(self.root)
-        bottom.pack(side="bottom", fill="x", padx=8, pady=(0, 4))
-
-        log_frame = ttk.LabelFrame(bottom, text="日志")
-        log_frame.pack(fill="x", pady=(0, 4))
-        self._log_text = tk.Text(log_frame, height=6, state="disabled", wrap="word",
-                                 bg=CLR["surface"], fg=CLR["fg"], font=FONT_SMALL,
-                                 relief="flat", borderwidth=0, padx=8, pady=4)
-        log_scroll = ttk.Scrollbar(log_frame, command=self._log_text.yview)
-        self._log_text.configure(yscrollcommand=log_scroll.set)
-        self._log_text.pack(side="left", fill="both", expand=True)
-        log_scroll.pack(side="right", fill="y")
-
-        self._status_var = tk.StringVar(value="● 就绪")
-        self._status_bar = tk.Label(bottom, textvariable=self._status_var,
-                                    anchor="w", font=FONT_SMALL, padx=12, pady=4,
-                                    bg=CLR["border"], fg=CLR["fg"])
-        self._status_bar.pack(fill="x")
-
-    # ================================================================
-    # 标签页 1 — 密钥管理 (三栏并排)
-    # ================================================================
-
-    def _build_key_tab(self, parent: ttk.Frame) -> None:
-        # 上部: 三栏并排
-        cols = ttk.Frame(parent)
-        cols.pack(fill="x", **PAD)
+        cols = QHBoxLayout()
+        cols.setSpacing(10)
 
         # 栏 1 — 生成
-        col1 = ttk.Frame(cols)
-        col1.pack(side="left", fill="both", expand=True, padx=(0, 6))
-        gen_frame = ttk.LabelFrame(col1, text="生成密钥对")
-        gen_frame.pack(fill="both", expand=True)
-        ttk.Button(gen_frame, text="生成 RSA-4096 密钥对",
-                   command=self._on_generate_keys).pack(**PAD)
-        self._key_info_var = tk.StringVar(value="尚未生成或加载密钥")
-        ttk.Label(gen_frame, textvariable=self._key_info_var, font=FONT_SMALL,
-                  foreground=CLR["fg_dim"], wraplength=240).pack(**PAD)
-        self._key_progress = ttk.Progressbar(gen_frame, mode="indeterminate", length=200)
+        gen = QGroupBox("生成密钥对")
+        g1 = QVBoxLayout(gen)
+        btn_gen = QPushButton("生成 RSA-4096 密钥对")
+        btn_gen.clicked.connect(self._on_generate_keys)
+        g1.addWidget(btn_gen)
+        self._key_info_label = QLabel("尚未生成或加载密钥")
+        self._key_info_label.setWordWrap(True)
+        self._key_info_label.setStyleSheet("color: #9399b2; font-size: 12px;")
+        g1.addWidget(self._key_info_label)
+        self._key_progress = QProgressBar()
+        self._key_progress.setRange(0, 0)  # indeterminate
+        self._key_progress.setVisible(False)
+        g1.addWidget(self._key_progress)
+        g1.addStretch()
+        cols.addWidget(gen)
 
         # 栏 2 — 保存
-        col2 = ttk.Frame(cols)
-        col2.pack(side="left", fill="both", expand=True, padx=6)
-        save_frame = ttk.LabelFrame(col2, text="保存密钥到文件")
-        save_frame.pack(fill="both", expand=True)
-        ttk.Button(save_frame, text="保存私钥", command=self._on_save_private).pack(fill="x", **PAD_SM)
-        ttk.Button(save_frame, text="保存公钥", command=self._on_save_public).pack(fill="x", **PAD_SM)
-        ttk.Separator(save_frame, orient="horizontal").pack(fill="x", padx=8, pady=4)
-        ttk.Label(save_frame, text="私钥保护密码 (可选):").pack(anchor="w", padx=8, pady=(4, 0))
-        self._key_password_var = tk.StringVar()
-        ttk.Entry(save_frame, textvariable=self._key_password_var, show="*").pack(fill="x", padx=8, pady=4)
+        save = QGroupBox("保存密钥到文件")
+        g2 = QVBoxLayout(save)
+        g2.addWidget(QPushButton("保存私钥", clicked=self._on_save_private))
+        g2.addWidget(QPushButton("保存公钥", clicked=self._on_save_public))
+        g2.addWidget(_hsep())
+        g2.addWidget(QLabel("私钥保护密码 (可选):"))
+        self._key_password_edit = QLineEdit()
+        self._key_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        g2.addWidget(self._key_password_edit)
+        g2.addStretch()
+        cols.addWidget(save)
 
         # 栏 3 — 加载
-        col3 = ttk.Frame(cols)
-        col3.pack(side="left", fill="both", expand=True, padx=(6, 0))
-        load_frame = ttk.LabelFrame(col3, text="从文件加载密钥")
-        load_frame.pack(fill="both", expand=True)
-        ttk.Button(load_frame, text="加载私钥", command=self._on_load_private).pack(fill="x", **PAD_SM)
-        ttk.Button(load_frame, text="加载公钥", command=self._on_load_public).pack(fill="x", **PAD_SM)
-        ttk.Separator(load_frame, orient="horizontal").pack(fill="x", padx=8, pady=4)
-        self._loaded_status_var = tk.StringVar(value="私钥: ✗    公钥: ✗")
-        ttk.Label(load_frame, textvariable=self._loaded_status_var).pack(padx=8, pady=4)
+        load = QGroupBox("从文件加载密钥")
+        g3 = QVBoxLayout(load)
+        g3.addWidget(QPushButton("加载私钥", clicked=self._on_load_private))
+        g3.addWidget(QPushButton("加载公钥", clicked=self._on_load_public))
+        g3.addWidget(_hsep())
+        self._loaded_status_label = QLabel("私钥: ✗    公钥: ✗")
+        g3.addWidget(self._loaded_status_label)
+        g3.addStretch()
+        cols.addWidget(load)
+
+        layout.addLayout(cols)
+        return page
 
     # ================================================================
     # 标签页 2 — 文件加解密
     # ================================================================
 
-    def _build_file_tab(self, parent: ttk.Frame) -> None:
-        # 模式选择 (横幅)
-        banner = tk.Frame(parent, bg=CLR["surface"], height=36)
-        banner.pack(fill="x", **PAD)
-        banner.pack_propagate(False)
-        self._file_mode_var = tk.StringVar(value="password")
-        ttk.Radiobutton(banner, text="密码模式", variable=self._file_mode_var,
-                        value="password", command=self._on_file_mode_change).pack(side="left", padx=16, pady=6)
-        ttk.Radiobutton(banner, text="RSA 密钥模式", variable=self._file_mode_var,
-                        value="rsa", command=self._on_file_mode_change).pack(side="left", padx=16, pady=6)
+    def _build_file_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(8)
+
+        # 模式横幅
+        banner = QFrame(objectName="banner")
+        banner.setFixedHeight(42)
+        bl = QHBoxLayout(banner)
+        bl.setContentsMargins(16, 0, 16, 0)
+        self._file_mode_pwd = QRadioButton("密码模式")
+        self._file_mode_pwd.setChecked(True)
+        self._file_mode_rsa = QRadioButton("RSA 密钥模式")
+        self._file_mode_pwd.toggled.connect(self._on_file_mode_toggle)
+        bl.addWidget(self._file_mode_pwd)
+        bl.addWidget(self._file_mode_rsa)
+        bl.addStretch()
+        layout.addWidget(banner)
 
         # 文件选择
-        pick_frame = ttk.LabelFrame(parent, text="选择文件")
-        pick_frame.pack(fill="x", **PAD)
-        row = ttk.Frame(pick_frame)
-        row.pack(fill="x", **PAD)
-        self._file_path_var = tk.StringVar()
-        ttk.Entry(row, textvariable=self._file_path_var, font=FONT).pack(
-            side="left", fill="x", expand=True
-        )
-        ttk.Button(row, text=" 浏 览 ", command=self._on_browse_file,
-                   style="Accent.TButton").pack(side="right", padx=6)
-
-        self._file_output_var = tk.StringVar()
-        ttk.Label(pick_frame, textvariable=self._file_output_var,
-                  foreground=CLR["fg_dim"], font=FONT_SMALL).pack(anchor="w", padx=10, pady=(0, 6))
+        file_group = QGroupBox("选择文件")
+        fl = QVBoxLayout(file_group)
+        row = QHBoxLayout()
+        self._file_path_edit = QLineEdit()
+        self._file_path_edit.setPlaceholderText("选择要加解密的文件...")
+        row.addWidget(self._file_path_edit, 1)
+        btn_browse = QPushButton("浏览")
+        btn_browse.clicked.connect(self._on_browse_file)
+        row.addWidget(btn_browse)
+        fl.addLayout(row)
+        self._file_output_hint = QLabel("", objectName="hintLabel")
+        fl.addWidget(self._file_output_hint)
+        layout.addWidget(file_group)
 
         # 密码 + 强度
-        self._file_password_frame = ttk.Frame(parent)
-        self._file_password_frame.pack(fill="x", **PAD)
-        ttk.Label(self._file_password_frame, text="密码:").pack(side="left")
-        self._file_password_var = tk.StringVar()
-        self._file_password_var.trace_add("write", lambda *a: self._update_pw_strength("file"))
-        pw_entry = ttk.Entry(self._file_password_frame, textvariable=self._file_password_var,
-                             show="*", width=36)
-        pw_entry.pack(side="left", padx=6)
-        pw_entry.bind("<KeyRelease>", lambda e: self._update_pw_strength("file"))
-        # 强度条
-        self._file_pw_bar = tk.Canvas(self._file_password_frame, width=100, height=8,
-                                      bg=CLR["surface"], highlightthickness=0)
-        self._file_pw_bar.pack(side="left", padx=6)
-        self._file_pw_label = ttk.Label(self._file_password_frame, text="", font=FONT_SMALL,
-                                        foreground=CLR["fg_dim"])
-        self._file_pw_label.pack(side="left")
+        self._file_pwd_group = QGroupBox("密码设置")
+        pwd_layout = QVBoxLayout(self._file_pwd_group)
+        pwd_row = QHBoxLayout()
+        pwd_row.addWidget(QLabel("密码:"))
+        self._file_password_edit = QLineEdit()
+        self._file_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._file_password_edit.setPlaceholderText("输入加密/解密密码")
+        self._file_password_edit.textChanged.connect(lambda: self._update_pw_strength("file"))
+        pwd_row.addWidget(self._file_password_edit, 1)
+        self._file_pw_bar = QProgressBar()
+        self._file_pw_bar.setRange(0, 5)
+        self._file_pw_bar.setFixedWidth(100)
+        self._file_pw_bar.setFixedHeight(8)
+        self._file_pw_bar.setTextVisible(False)
+        pwd_row.addWidget(self._file_pw_bar)
+        self._file_pw_label = QLabel("", objectName="hintLabel")
+        pwd_row.addWidget(self._file_pw_label)
+        pwd_layout.addLayout(pwd_row)
 
-        # 次数限制
-        attempts_frame = ttk.Frame(parent)
-        attempts_frame.pack(fill="x", **PAD)
-        ttk.Label(attempts_frame, text="最大解密尝试次数 (0=无限):").pack(side="left")
-        self._file_attempts_var = tk.IntVar(value=0)
-        ttk.Spinbox(attempts_frame, from_=0, to=255, textvariable=self._file_attempts_var,
-                    width=5).pack(side="left", padx=6)
+        # 次数
+        att_row = QHBoxLayout()
+        att_row.addWidget(QLabel("最大解密尝试次数 (0=无限):"))
+        self._file_attempts_spin = QSpinBox()
+        self._file_attempts_spin.setRange(0, 255)
+        att_row.addWidget(self._file_attempts_spin)
+        att_row.addStretch()
+        pwd_layout.addLayout(att_row)
+        layout.addWidget(self._file_pwd_group)
 
-        # 伪装方式
-        disguise_frame = ttk.Frame(parent)
-        disguise_frame.pack(fill="x", **PAD)
-        ttk.Label(disguise_frame, text="伪装方式:").pack(side="left")
-        methods = disguise.get_methods()
-        self._file_disguise_var = tk.StringVar(value="无伪装")
-        self._file_disguise_combo = ttk.Combobox(
-            disguise_frame, textvariable=self._file_disguise_var,
-            values=[m["name"] for m in methods.values()],
-            state="readonly", width=16,
-        )
-        self._file_disguise_combo.pack(side="left", padx=6)
-        self._file_disguise_combo.bind("<<ComboboxSelected>>", self._on_file_disguise_change)
-        self._disguise_name_to_key = {m["name"]: k for k, m in methods.items()}
+        # 伪装
+        dis_group = QGroupBox("伪装方式")
+        dl = QHBoxLayout(dis_group)
+        dl.addWidget(QLabel("伪装方式:"))
+        self._file_disguise_combo = QComboBox()
+        self._file_disguise_combo.addItems([m["name"] for m in disguise.get_methods().values()])
+        self._file_disguise_combo.currentTextChanged.connect(self._on_file_disguise_change)
+        dl.addWidget(self._file_disguise_combo)
+        dl.addStretch()
+        layout.addWidget(dis_group)
 
-        # 载体文件
-        self._file_carrier_frame = ttk.Frame(parent)
-        ttk.Label(self._file_carrier_frame, text="载体文件:").pack(side="left")
-        self._file_carrier_var = tk.StringVar()
-        ttk.Entry(self._file_carrier_frame, textvariable=self._file_carrier_var,
-                  width=30).pack(side="left", fill="x", expand=True, padx=6)
-        ttk.Button(self._file_carrier_frame, text="浏览", command=self._on_browse_file_carrier,
-                   style="Accent.TButton").pack(side="right", padx=4)
-        self._file_carrier_label = ttk.Label(parent, text="", font=FONT_SMALL,
-                                             foreground=CLR["warn"])
-
-        # 输出提示
-        self._file_output_var = tk.StringVar()
-        ttk.Label(parent, textvariable=self._file_output_var, foreground=CLR["fg_dim"],
-                  font=FONT_SMALL).pack(anchor="w", padx=10, pady=(4, 0))
+        # 载体
+        self._file_carrier_group = QGroupBox("载体文件")
+        cl = QHBoxLayout(self._file_carrier_group)
+        self._file_carrier_edit = QLineEdit()
+        self._file_carrier_edit.setPlaceholderText("选择载体文件...")
+        cl.addWidget(self._file_carrier_edit, 1)
+        btn_carrier = QPushButton("浏览")
+        btn_carrier.clicked.connect(self._on_browse_file_carrier)
+        cl.addWidget(btn_carrier)
+        self._file_carrier_group.setVisible(False)
+        layout.addWidget(self._file_carrier_group)
 
         # 操作按钮
-        btn_frame = ttk.Frame(parent)
-        btn_frame.pack(fill="x", **PAD)
-        ttk.Button(btn_frame, text="  加 密  ", command=self._on_encrypt_file,
-                   style="Accent.TButton").pack(side="left", padx=6)
-        ttk.Button(btn_frame, text="  解 密  ", command=self._on_decrypt_file,
-                   style="Danger.TButton").pack(side="left", padx=6)
+        btn_row = QHBoxLayout()
+        btn_enc = QPushButton("  加 密  ", objectName="encryptBtn")
+        btn_enc.clicked.connect(self._on_encrypt_file)
+        btn_dec = QPushButton("  解 密  ", objectName="decryptBtn")
+        btn_dec.clicked.connect(self._on_decrypt_file)
+        btn_row.addStretch()
+        btn_row.addWidget(btn_enc)
+        btn_row.addWidget(btn_dec)
+        layout.addLayout(btn_row)
+        layout.addStretch()
+        return page
 
     # ================================================================
     # 标签页 3 — 文件夹加解密
     # ================================================================
 
-    def _build_folder_tab(self, parent: ttk.Frame) -> None:
+    def _build_folder_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(8)
+
         # 模式 + 打包横幅
-        banner = tk.Frame(parent, bg=CLR["surface"], height=36)
-        banner.pack(fill="x", **PAD)
-        banner.pack_propagate(False)
-        self._folder_mode_var = tk.StringVar(value="password")
-        ttk.Radiobutton(banner, text="密码模式", variable=self._folder_mode_var,
-                        value="password", command=self._on_folder_mode_change).pack(side="left", padx=16, pady=6)
-        ttk.Radiobutton(banner, text="RSA 密钥模式", variable=self._folder_mode_var,
-                        value="rsa", command=self._on_folder_mode_change).pack(side="left", padx=16, pady=6)
-        ttk.Separator(banner, orient="vertical").pack(side="left", fill="y", padx=10, pady=4)
-        self._folder_pack_var = tk.StringVar(value="per_file")
-        ttk.Radiobutton(banner, text="每个文件单独加密", variable=self._folder_pack_var,
-                        value="per_file", command=self._on_pack_mode_change).pack(side="left", padx=14, pady=6)
-        ttk.Radiobutton(banner, text="打包为单个文件", variable=self._folder_pack_var,
-                        value="single_file", command=self._on_pack_mode_change).pack(side="left", padx=14, pady=6)
+        banner = QFrame(objectName="banner")
+        banner.setFixedHeight(42)
+        bl = QHBoxLayout(banner)
+        bl.setContentsMargins(16, 0, 16, 0)
+        self._folder_mode_pwd = QRadioButton("密码模式")
+        self._folder_mode_pwd.setChecked(True)
+        self._folder_mode_rsa = QRadioButton("RSA 密钥模式")
+        self._folder_mode_pwd.toggled.connect(self._on_folder_mode_toggle)
+        bl.addWidget(self._folder_mode_pwd)
+        bl.addWidget(self._folder_mode_rsa)
+        bl.addWidget(_vsep())
+        self._folder_pack_per = QRadioButton("每个文件单独加密")
+        self._folder_pack_per.setChecked(True)
+        self._folder_pack_single = QRadioButton("打包为单个文件")
+        self._folder_pack_single.toggled.connect(self._on_pack_mode_toggle)
+        bl.addWidget(self._folder_pack_per)
+        bl.addWidget(self._folder_pack_single)
+        bl.addStretch()
+        layout.addWidget(banner)
 
         # 源
-        self._src_frame = ttk.LabelFrame(parent, text="源文件夹")
-        self._src_frame.pack(fill="x", **PAD)
-        row1 = ttk.Frame(self._src_frame)
-        row1.pack(fill="x", **PAD)
-        self._folder_src_var = tk.StringVar()
-        ttk.Entry(row1, textvariable=self._folder_src_var, font=FONT).pack(
-            side="left", fill="x", expand=True
-        )
-        self._btn_browse_src_file = ttk.Button(row1, text="选择文件", command=self._on_browse_src_file)
-        self._btn_browse_src_folder = ttk.Button(row1, text=" 浏 览 ", command=self._on_browse_src_folder,
-                                                 style="Accent.TButton")
-        self._btn_browse_src_folder.pack(side="right", padx=4)
+        self._src_group = QGroupBox("源文件夹")
+        sl = QVBoxLayout(self._src_group)
+        sr = QHBoxLayout()
+        self._folder_src_edit = QLineEdit()
+        self._folder_src_edit.setPlaceholderText("选择源文件夹...")
+        sr.addWidget(self._folder_src_edit, 1)
+        self._btn_src_folder = QPushButton("浏览")
+        self._btn_src_folder.clicked.connect(self._on_browse_src_folder)
+        sr.addWidget(self._btn_src_folder)
+        self._btn_src_file = QPushButton("选择文件")
+        self._btn_src_file.clicked.connect(self._on_browse_src_file)
+        self._btn_src_file.setVisible(False)
+        sr.addWidget(self._btn_src_file)
+        sl.addLayout(sr)
+        layout.addWidget(self._src_group)
 
         # 目标
-        dst_frame = ttk.LabelFrame(parent, text="输出文件夹")
-        dst_frame.pack(fill="x", **PAD)
-        row2 = ttk.Frame(dst_frame)
-        row2.pack(fill="x", **PAD)
-        self._folder_dst_var = tk.StringVar()
-        ttk.Entry(row2, textvariable=self._folder_dst_var, font=FONT).pack(
-            side="left", fill="x", expand=True
-        )
-        ttk.Button(row2, text=" 浏 览 ", command=self._on_browse_dst_folder,
-                   style="Accent.TButton").pack(side="right", padx=4)
+        dst_group = QGroupBox("输出文件夹")
+        dl = QHBoxLayout(dst_group)
+        self._folder_dst_edit = QLineEdit()
+        self._folder_dst_edit.setPlaceholderText("选择输出文件夹...")
+        dl.addWidget(self._folder_dst_edit, 1)
+        dl.addWidget(QPushButton("浏览", clicked=self._on_browse_dst_folder))
+        layout.addWidget(dst_group)
 
         # 密码 + 强度
-        self._folder_password_frame = ttk.Frame(parent)
-        self._folder_password_frame.pack(fill="x", **PAD)
-        ttk.Label(self._folder_password_frame, text="密码:").pack(side="left")
-        self._folder_password_var = tk.StringVar()
-        self._folder_password_var.trace_add("write", lambda *a: self._update_pw_strength("folder"))
-        pw_entry = ttk.Entry(self._folder_password_frame, textvariable=self._folder_password_var,
-                             show="*", width=36)
-        pw_entry.pack(side="left", padx=6)
-        pw_entry.bind("<KeyRelease>", lambda e: self._update_pw_strength("folder"))
-        self._folder_pw_bar = tk.Canvas(self._folder_password_frame, width=100, height=8,
-                                        bg=CLR["surface"], highlightthickness=0)
-        self._folder_pw_bar.pack(side="left", padx=6)
-        self._folder_pw_label = ttk.Label(self._folder_password_frame, text="", font=FONT_SMALL,
-                                          foreground=CLR["fg_dim"])
-        self._folder_pw_label.pack(side="left")
+        self._folder_pwd_group = QGroupBox("密码设置")
+        pwd_layout = QVBoxLayout(self._folder_pwd_group)
+        pwd_row = QHBoxLayout()
+        pwd_row.addWidget(QLabel("密码:"))
+        self._folder_password_edit = QLineEdit()
+        self._folder_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._folder_password_edit.setPlaceholderText("输入加密/解密密码")
+        self._folder_password_edit.textChanged.connect(lambda: self._update_pw_strength("folder"))
+        pwd_row.addWidget(self._folder_password_edit, 1)
+        self._folder_pw_bar = QProgressBar()
+        self._folder_pw_bar.setRange(0, 5)
+        self._folder_pw_bar.setFixedWidth(100)
+        self._folder_pw_bar.setFixedHeight(8)
+        self._folder_pw_bar.setTextVisible(False)
+        pwd_row.addWidget(self._folder_pw_bar)
+        self._folder_pw_label = QLabel("", objectName="hintLabel")
+        pwd_row.addWidget(self._folder_pw_label)
+        pwd_layout.addLayout(pwd_row)
 
-        # 次数限制
-        attempts_frame = ttk.Frame(parent)
-        attempts_frame.pack(fill="x", **PAD)
-        ttk.Label(attempts_frame, text="最大解密尝试次数 (0=无限):").pack(side="left")
-        self._folder_attempts_var = tk.IntVar(value=0)
-        ttk.Spinbox(attempts_frame, from_=0, to=255, textvariable=self._folder_attempts_var,
-                    width=5).pack(side="left", padx=6)
+        att_row = QHBoxLayout()
+        att_row.addWidget(QLabel("最大解密尝试次数 (0=无限):"))
+        self._folder_attempts_spin = QSpinBox()
+        self._folder_attempts_spin.setRange(0, 255)
+        att_row.addWidget(self._folder_attempts_spin)
+        att_row.addStretch()
+        pwd_layout.addLayout(att_row)
+        layout.addWidget(self._folder_pwd_group)
 
-        # 伪装方式
-        folder_disguise_frame = ttk.Frame(parent)
-        folder_disguise_frame.pack(fill="x", **PAD)
-        ttk.Label(folder_disguise_frame, text="伪装方式:").pack(side="left")
-        self._folder_disguise_var = tk.StringVar(value="无伪装")
-        self._folder_disguise_combo = ttk.Combobox(
-            folder_disguise_frame, textvariable=self._folder_disguise_var,
-            values=[m["name"] for m in disguise.get_methods().values()],
-            state="readonly", width=16,
-        )
-        self._folder_disguise_combo.pack(side="left", padx=6)
-        self._folder_disguise_combo.bind("<<ComboboxSelected>>", self._on_folder_disguise_change)
+        # 伪装
+        dis_group = QGroupBox("伪装方式")
+        disl = QHBoxLayout(dis_group)
+        disl.addWidget(QLabel("伪装方式:"))
+        self._folder_disguise_combo = QComboBox()
+        self._folder_disguise_combo.addItems([m["name"] for m in disguise.get_methods().values()])
+        disl.addWidget(self._folder_disguise_combo)
+        disl.addStretch()
+        layout.addWidget(dis_group)
 
-        # 操作按钮
-        btn_frame = ttk.Frame(parent)
-        btn_frame.pack(fill="x", **PAD)
-        ttk.Button(btn_frame, text="  加密文件夹  ", command=self._on_encrypt_folder,
-                   style="Accent.TButton").pack(side="left", padx=6)
-        ttk.Button(btn_frame, text="  解密文件夹  ", command=self._on_decrypt_folder,
-                   style="Danger.TButton").pack(side="left", padx=6)
+        # 操作
+        btn_row = QHBoxLayout()
+        btn_enc = QPushButton("  加密文件夹  ", objectName="encryptBtn")
+        btn_enc.clicked.connect(self._on_encrypt_folder)
+        btn_dec = QPushButton("  解密文件夹  ", objectName="decryptBtn")
+        btn_dec.clicked.connect(self._on_decrypt_folder)
+        btn_row.addStretch()
+        btn_row.addWidget(btn_enc)
+        btn_row.addWidget(btn_dec)
+        layout.addLayout(btn_row)
 
         # 进度
-        prog_frame = ttk.Frame(parent)
-        prog_frame.pack(fill="x", **PAD)
-        self._folder_progress = ttk.Progressbar(prog_frame, mode="determinate", length=400)
-        self._folder_progress.pack(side="left", fill="x", expand=True, padx=4)
-        self._folder_progress_var = tk.StringVar(value="")
-        ttk.Label(prog_frame, textvariable=self._folder_progress_var,
-                  font=FONT_SMALL, foreground=CLR["fg_dim"]).pack(side="right", padx=6)
+        prog_row = QHBoxLayout()
+        self._folder_progress = QProgressBar()
+        self._folder_progress.setVisible(False)
+        prog_row.addWidget(self._folder_progress, 1)
+        self._folder_progress_label = QLabel("", objectName="hintLabel")
+        prog_row.addWidget(self._folder_progress_label)
+        layout.addLayout(prog_row)
+        layout.addStretch()
+        return page
 
     # ================================================================
     # 密码强度
     # ================================================================
 
-    def _calc_pw_strength(self, pw: str) -> tuple[int, str]:
+    def _calc_pw_strength(self, pw: str) -> tuple[int, str, str]:
         if not pw:
-            return 0, ""
+            return 0, "", "#3e3e56"
         score = 0
         if len(pw) >= 8:
             score += 1
@@ -448,117 +616,96 @@ class MSecretApp:
             score += 1
         if any(not c.isalnum() for c in pw):
             score += 1
+        colors = ["", "#f38ba8", "#fab387", "#f9e2af", "#a6e3a1", "#89b4fa"]
         labels = ["", "弱", "较弱", "中等", "较强", "强"]
-        return min(score, 5), labels[min(score, 5)]
+        s = min(score, 5)
+        return s, labels[s], colors[s]
 
-    def _update_pw_strength(self, target: str) -> None:
+    def _update_pw_strength(self, target: str):
         if target == "file":
-            pw = self._file_password_var.get()
+            pw = self._file_password_edit.text()
             bar = self._file_pw_bar
             lbl = self._file_pw_label
         else:
-            pw = self._folder_password_var.get()
+            pw = self._folder_password_edit.text()
             bar = self._folder_pw_bar
             lbl = self._folder_pw_label
-
-        score, label = self._calc_pw_strength(pw)
-        colors = ["", CLR["error"], "#fab387", "#f9e2af", CLR["success"], CLR["accent"]]
-        bar.delete("all")
-        if score > 0:
-            w = 100 * score / 5
-            bar.create_rectangle(0, 0, w, 8, fill=colors[score], outline="", width=0)
-        lbl.configure(text=label, foreground=colors[score] if score > 0 else CLR["fg_dim"])
+        score, label, color = self._calc_pw_strength(pw)
+        bar.setValue(score)
+        bar.setStyleSheet(f"QProgressBar::chunk {{ background: {color}; }}")
+        lbl.setText(label)
+        lbl.setStyleSheet(f"color: {color}; font-size: 12px;")
 
     # ================================================================
     # 日志 & 状态
     # ================================================================
 
-    def _log(self, tag: str = "[信息]", message: str = "") -> None:
-        self._log_queue.put(f"{_timestamp()} {tag} {message}")
+    def _log(self, message: str):
+        ts = time.strftime("%H:%M:%S")
+        self._log_text.appendPlainText(f"{ts}  {message}")
 
-    def _poll_log_queue(self) -> None:
-        while True:
-            try:
-                msg = self._log_queue.get_nowait()
-            except queue.Empty:
-                break
-            self._log_text.configure(state="normal")
-
-            # 根据标签着色
-            tag_end = msg.index("] ", _timestamp().__len__()) + 2 if "] " in msg else len(msg)
-            self._log_text.insert("end", msg[:tag_end])
-            body = msg[tag_end:]
-            if body:
-                self._log_text.insert("end", body)
-
-            # 颜色标记
-            if "[成功]" in msg:
-                self._log_text.tag_add("success", "end-1c linestart", "end-1c")
-                self._log_text.tag_configure("success", foreground=CLR["success"])
-            elif "[错误]" in msg or "失败" in msg:
-                self._log_text.tag_add("error", "end-1c linestart", "end-1c")
-                self._log_text.tag_configure("error", foreground=CLR["error"])
-
-            self._log_text.insert("end", "\n")
-            self._log_text.see("end")
-            self._log_text.configure(state="disabled")
-        self.root.after(200, self._poll_log_queue)
-
-    def _set_status(self, text: str, color: str | None = None) -> None:
-        self._status_var.set(text)
-        if color:
-            self._status_bar.configure(bg=color)
-            # 2 秒后恢复
-            if self._status_revert_id:
-                self.root.after_cancel(self._status_revert_id)
-            self._status_revert_id = self.root.after(2000, lambda: (
-                self._status_bar.configure(bg=CLR["border"]),
-                setattr(self, "_status_revert_id", None)
+    def _set_status(self, text: str, color: str = "#cdd6f4"):
+        self._status_bar.showMessage(text)
+        self._status_bar.setStyleSheet(
+            f"QStatusBar {{ background: #2e2e42; color: {color}; "
+            f"border-top: 1px solid #45475a; font-weight: bold; }}"
+        )
+        if color != "#cdd6f4":
+            QTimer.singleShot(2500, lambda: self._status_bar.setStyleSheet(
+                "QStatusBar { background: #2e2e42; color: #cdd6f4; "
+                "border-top: 1px solid #45475a; }"
             ))
 
     # ================================================================
-    # 密钥管理 — 事件处理
+    # 密钥管理 — 事件
     # ================================================================
 
-    def _on_generate_keys(self) -> None:
-        self._set_status("● 正在生成密钥对...", CLR["accent"])
-        self._key_progress.pack(**PAD)
-        self._key_progress.start()
+    def _on_generate_keys(self):
+        self._set_status("● 正在生成密钥对...", "#89b4fa")
+        self._key_progress.setVisible(True)
+        self._key_progress.setRange(0, 0)
 
-        def _task() -> None:
-            try:
-                priv, pub = key_manager.generate_key_pair()
-                self.private_key_pem = key_manager.serialize_private_key(priv)
-                self.public_key_pem = key_manager.serialize_public_key(pub)
-                pub_numbers = pub.public_numbers()
-                fingerprint = hex(pub_numbers.n)[2:41]
-                self.root.after(0, lambda: self._key_info_var.set(
-                    f"RSA-4096 密钥对已生成\n公钥指纹: {fingerprint}..."
-                ))
-                self.root.after(0, self._update_loaded_status)
-                self.root.after(0, lambda: self._log("[成功]", "RSA-4096 密钥对已生成。"))
-                self.root.after(0, lambda: self._set_status("● 就绪", CLR["success"]))
-            except Exception as e:
-                self.root.after(0, lambda: self._log("[错误]", f"密钥生成失败: {e}"))
-                self.root.after(0, lambda: self._set_status("● 密钥生成失败", CLR["error"]))
-            finally:
-                self.root.after(0, self._key_progress.stop)
-                self.root.after(0, lambda: self._key_progress.pack_forget())
+        class GenThread(QThread):
+            done = Signal(object, object)  # (priv_pem, pub_pem)
+            failed = Signal(str)
 
-        threading.Thread(target=_task, daemon=True).start()
+            def run(self):
+                try:
+                    priv, pub = key_manager.generate_key_pair()
+                    priv_pem = key_manager.serialize_private_key(priv)
+                    pub_pem = key_manager.serialize_public_key(pub)
+                    fingerprint = hex(pub.public_numbers().n)[2:41]
+                    self.done.emit(priv_pem, pub_pem)
+                except Exception as e:
+                    self.failed.emit(str(e))
 
-    def _on_save_private(self) -> None:
-        if self.private_key_pem is None:
-            messagebox.showwarning("提示", "请先生成或加载私钥。")
+        self._gen_thread = GenThread()
+        self._gen_thread.done.connect(self._on_keys_generated)
+        self._gen_thread.failed.connect(lambda e: self._log(f"[错误] 密钥生成失败: {e}"))
+        self._gen_thread.finished.connect(lambda: (
+            self._key_progress.setVisible(False),
+            self._key_progress.setRange(0, 100),
+            self._set_status("● 就绪")
+        ))
+        self._gen_thread.start()
+
+    def _on_keys_generated(self, priv_pem, pub_pem):
+        self.private_key_pem = priv_pem
+        self.public_key_pem = pub_pem
+        fp = hex(key_manager.load_public_key(pub_pem).public_numbers().n)[2:41]
+        self._key_info_label.setText(f"RSA-4096 密钥对已生成\n公钥指纹: {fp}...")
+        self._update_loaded_status()
+        self._log("[成功] RSA-4096 密钥对已生成。")
+
+    def _on_save_private(self):
+        if not self.private_key_pem:
+            QMessageBox.warning(self, "提示", "请先生成或加载私钥。")
             return
-        path = filedialog.asksaveasfilename(
-            title="保存私钥", defaultextension=".pem",
-            filetypes=[("PEM 文件", "*.pem"), ("所有文件", "*.*")],
-        )
+        path, _ = QFileDialog.getSaveFileName(self, "保存私钥", "", "PEM 文件 (*.pem);;所有文件 (*.*)")
         if not path:
             return
         try:
-            pwd = self._key_password_var.get() or None
+            pwd = self._key_password_edit.text() or None
             if pwd and self.private_key_pem:
                 priv = key_manager.load_private_key(self.private_key_pem)
                 pem = key_manager.serialize_private_key(priv, pwd)
@@ -566,32 +713,26 @@ class MSecretApp:
                 pem = self.private_key_pem
             with open(path, "wb") as f:
                 f.write(pem)
-            self._log("[成功]", f"私钥已保存: {os.path.basename(path)}")
+            self._log(f"[成功] 私钥已保存: {os.path.basename(path)}")
         except Exception as e:
-            messagebox.showerror("错误", f"保存私钥失败:\n{e}")
+            QMessageBox.critical(self, "错误", f"保存私钥失败:\n{e}")
 
-    def _on_save_public(self) -> None:
-        if self.public_key_pem is None:
-            messagebox.showwarning("提示", "请先生成或加载公钥。")
+    def _on_save_public(self):
+        if not self.public_key_pem:
+            QMessageBox.warning(self, "提示", "请先生成或加载公钥。")
             return
-        path = filedialog.asksaveasfilename(
-            title="保存公钥", defaultextension=".pem",
-            filetypes=[("PEM 文件", "*.pem"), ("所有文件", "*.*")],
-        )
+        path, _ = QFileDialog.getSaveFileName(self, "保存公钥", "", "PEM 文件 (*.pem);;所有文件 (*.*)")
         if not path:
             return
         try:
             with open(path, "wb") as f:
                 f.write(self.public_key_pem)
-            self._log("[成功]", f"公钥已保存: {os.path.basename(path)}")
+            self._log(f"[成功] 公钥已保存: {os.path.basename(path)}")
         except Exception as e:
-            messagebox.showerror("错误", f"保存公钥失败:\n{e}")
+            QMessageBox.critical(self, "错误", f"保存公钥失败:\n{e}")
 
-    def _on_load_private(self) -> None:
-        path = filedialog.askopenfilename(
-            title="加载私钥",
-            filetypes=[("PEM 文件", "*.pem"), ("所有文件", "*.*")],
-        )
+    def _on_load_private(self):
+        path, _ = QFileDialog.getOpenFileName(self, "加载私钥", "", "PEM 文件 (*.pem);;所有文件 (*.*)")
         if not path:
             return
         try:
@@ -607,315 +748,265 @@ class MSecretApp:
                 key_manager.load_private_key(pem, pwd)
                 self.private_key_pem = pem
             self._update_loaded_status()
-            self._log("[成功]", f"私钥已加载: {os.path.basename(path)}")
+            self._log(f"[成功] 私钥已加载: {os.path.basename(path)}")
         except Exception as e:
-            messagebox.showerror("错误", f"加载私钥失败:\n{e}")
+            QMessageBox.critical(self, "错误", f"加载私钥失败:\n{e}")
 
-    def _on_load_public(self) -> None:
-        path = filedialog.askopenfilename(
-            title="加载公钥",
-            filetypes=[("PEM 文件", "*.pem"), ("所有文件", "*.*")],
-        )
+    def _on_load_public(self):
+        path, _ = QFileDialog.getOpenFileName(self, "加载公钥", "", "PEM 文件 (*.pem);;所有文件 (*.*)")
         if not path:
             return
         try:
             with open(path, "rb") as f:
                 pem = f.read()
-            key_manager.load_public_key(pem)
-            self.public_key_pem = pem
             pub = key_manager.load_public_key(pem)
-            pub_numbers = pub.public_numbers()
-            fingerprint = hex(pub_numbers.n)[2:41]
-            self._key_info_var.set(f"已加载公钥\n指纹: {fingerprint}...")
+            self.public_key_pem = pem
+            fp = hex(pub.public_numbers().n)[2:41]
+            self._key_info_label.setText(f"已加载公钥\n指纹: {fp}...")
             self._update_loaded_status()
-            self._log("[成功]", f"公钥已加载: {os.path.basename(path)}")
+            self._log(f"[成功] 公钥已加载: {os.path.basename(path)}")
         except Exception as e:
-            messagebox.showerror("错误", f"加载公钥失败:\n{e}")
+            QMessageBox.critical(self, "错误", f"加载公钥失败:\n{e}")
 
-    def _update_loaded_status(self) -> None:
+    def _update_loaded_status(self):
         priv_ok = "✓" if self.private_key_pem else "✗"
         pub_ok = "✓" if self.public_key_pem else "✗"
-        self._loaded_status_var.set(f"私钥: {priv_ok}    公钥: {pub_ok}")
+        self._loaded_status_label.setText(f"私钥: {priv_ok}    公钥: {pub_ok}")
 
     # ================================================================
-    # 文件加解密 — 事件处理
+    # 文件加解密 — 事件
     # ================================================================
 
-    def _on_file_mode_change(self) -> None:
-        if self._file_mode_var.get() == "password":
-            self._file_password_frame.pack(fill="x", **PAD)
-        else:
-            self._file_password_frame.pack_forget()
+    def _on_file_mode_toggle(self):
+        self._file_pwd_group.setVisible(self._file_mode_pwd.isChecked())
 
-    def _on_browse_file(self) -> None:
-        path = filedialog.askopenfilename(title="选择文件")
+    def _on_browse_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择文件")
         if path:
-            self._file_path_var.set(path)
-            self._update_file_output_hint()
+            self._file_path_edit.setText(path)
+            self._update_file_hint()
 
-    def _update_file_output_hint(self) -> None:
-        path = self._file_path_var.get()
+    def _update_file_hint(self):
+        path = self._file_path_edit.text()
         if not path:
-            self._file_output_var.set("")
+            self._file_output_hint.setText("")
             return
-        dk = self._disguise_name_to_key.get(self._file_disguise_var.get(), "none")
+        dk = self._disguise_name_to_key.get(self._file_disguise_combo.currentText(), "none")
         method = disguise.get_methods().get(dk, {})
         suffix = method.get("suffix", ".mse") or ".dat"
         if path.endswith(suffix) or path.endswith(".mse"):
-            self._file_output_var.set(f"→ 解密输出: {path[:path.rfind('.')]}")
+            self._file_output_hint.setText(f"→ 解密输出: {path[:path.rfind('.')]}")
         else:
-            self._file_output_var.set(f"→ 加密输出: {path}{suffix}")
+            self._file_output_hint.setText(f"→ 加密输出: {path}{suffix}")
 
-    # ---- 伪装事件 ----
-
-    def _on_file_disguise_change(self, _event=None) -> None:
-        dk = self._disguise_name_to_key.get(self._file_disguise_var.get(), "none")
+    def _on_file_disguise_change(self, name: str):
+        dk = self._disguise_name_to_key.get(name, "none")
         method = disguise.get_methods().get(dk, {})
-        if method.get("needs_carrier"):
-            self._file_carrier_frame.pack(fill="x", **PAD)
-        else:
-            self._file_carrier_frame.pack_forget()
-            self._file_carrier_label.pack_forget()
-        self._update_file_output_hint()
+        self._file_carrier_group.setVisible(method.get("needs_carrier", False))
+        self._update_file_hint()
 
-    def _on_browse_file_carrier(self) -> None:
-        dk = self._disguise_name_to_key.get(self._file_disguise_var.get(), "none")
+    def _on_browse_file_carrier(self):
+        dk = self._disguise_name_to_key.get(self._file_disguise_combo.currentText(), "none")
         if dk == "zip_comment":
-            path = filedialog.askopenfilename(
-                title="选择 ZIP 载体文件",
-                filetypes=[("ZIP 文件", "*.zip;*.docx;*.xlsx"), ("所有文件", "*.*")],
+            path, _ = QFileDialog.getOpenFileName(
+                self, "选择 ZIP 载体", "", "ZIP 文件 (*.zip *.docx *.xlsx);;所有文件 (*.*)"
             )
         else:
-            path = filedialog.askopenfilename(title="选择载体文件")
+            path, _ = QFileDialog.getOpenFileName(self, "选择载体文件")
         if path:
-            self._file_carrier_var.set(path)
-            self._file_carrier_label.configure(text=f"载体: {os.path.basename(path)}")
-            self._file_carrier_label.pack(anchor="w", padx=10)
+            self._file_carrier_edit.setText(path)
 
-    # ---- 文件加密 ----
-
-    def _on_encrypt_file(self) -> None:
-        path = self._file_path_var.get()
+    def _on_encrypt_file(self):
+        path = self._file_path_edit.text()
         if not path:
-            messagebox.showwarning("提示", "请先选择要加密的文件。")
+            QMessageBox.warning(self, "提示", "请先选择要加密的文件。")
             return
-        mode = self._file_mode_var.get()
-        max_attempts = self._file_attempts_var.get()
-        dk = self._disguise_name_to_key.get(self._file_disguise_var.get(), "none")
+        mode_pwd = self._file_mode_pwd.isChecked()
+        max_attempts = self._file_attempts_spin.value()
+        dk = self._disguise_name_to_key.get(self._file_disguise_combo.currentText(), "none")
         method = disguise.get_methods().get(dk, {})
         suffix = method.get("suffix", ".mse") or ".dat"
+        carrier = self._file_carrier_edit.text() if method.get("needs_carrier") else None
 
-        # 载体检查
-        carrier = self._file_carrier_var.get() if method.get("needs_carrier") else None
         if method.get("needs_carrier") and not carrier:
-            messagebox.showwarning("提示", "该伪装方式需要选择载体文件。")
+            QMessageBox.warning(self, "提示", "该伪装方式需要选择载体文件。")
             return
 
-        out_path = path + suffix
+        out_path = (carrier + suffix) if carrier else path + suffix
 
         try:
-            # 加密到字节
-            if mode == "password":
-                pwd = self._file_password_var.get()
+            if mode_pwd:
+                pwd = self._file_password_edit.text()
                 if not pwd:
-                    messagebox.showwarning("提示", "请输入密码。")
+                    QMessageBox.warning(self, "提示", "请输入密码。")
                     return
                 encrypted = crypto.encrypt_file_password_to_bytes(path, pwd, max_attempts)
             else:
-                if self.public_key_pem is None:
-                    messagebox.showwarning("提示", "请先在「密钥管理」中生成或加载公钥。")
+                if not self.public_key_pem:
+                    QMessageBox.warning(self, "提示", "请先在「密钥管理」中生成或加载公钥。")
                     return
                 encrypted = crypto.encrypt_file_rsa_to_bytes(path, self.public_key_pem, max_attempts)
 
-            # 伪装或直接写入
             if dk == "none":
                 with open(out_path, "wb") as f:
                     f.write(encrypted)
             else:
-                if not method.get("embed"):
-                    raise ValueError(f"未知伪装方式: {dk}")
-                if carrier:
-                    out_path = carrier + suffix
                 method["embed"](encrypted, carrier, out_path)  # type: ignore[arg-type]
 
-            attempts_info = f" (最多 {max_attempts} 次尝试)" if max_attempts > 0 else ""
-            self._log("[成功]", f"已加密: {os.path.basename(path)} → {os.path.basename(out_path)} [{method['name']}]{attempts_info}")
-            self._set_status("● 加密完成", CLR["success"])
-            messagebox.showinfo("完成", f"文件已加密:\n{out_path}\n伪装方式: {method['name']}{attempts_info}")
+            self._log(f"[成功] 已加密: {os.path.basename(path)} → {os.path.basename(out_path)} [{method['name']}]")
+            self._set_status("● 加密完成", "#a6e3a1")
+            QMessageBox.information(self, "完成", f"文件已加密:\n{out_path}\n伪装: {method['name']}")
         except Exception as e:
-            messagebox.showerror("错误", f"加密失败:\n{e}")
-            self._log("[错误]", f"加密失败: {e}")
+            QMessageBox.critical(self, "错误", f"加密失败:\n{e}")
+            self._log(f"[错误] 加密失败: {e}")
 
-    # ---- 文件解密 ----
-
-    def _on_decrypt_file(self) -> None:
-        path = self._file_path_var.get()
+    def _on_decrypt_file(self):
+        path = self._file_path_edit.text()
         if not path:
-            messagebox.showwarning("提示", "请先选择要解密的文件。")
+            QMessageBox.warning(self, "提示", "请先选择要解密的文件。")
             return
-        mode = self._file_mode_var.get()
+        mode_pwd = self._file_mode_pwd.isChecked()
 
         try:
-            # 自动检测并提取加密数据
             encrypted = disguise.auto_detect(path)
-
-            # 确定输出路径
             base = os.path.splitext(path)[0]
             out_path = base
 
-            # 解密
-            if mode == "password":
-                pwd = self._file_password_var.get()
+            if mode_pwd:
+                pwd = self._file_password_edit.text()
                 if not pwd:
-                    messagebox.showwarning("提示", "请输入密码。")
+                    QMessageBox.warning(self, "提示", "请输入密码。")
                     return
                 plaintext = crypto.decrypt_bytes_password(encrypted, pwd)
             else:
-                if self.private_key_pem is None:
-                    messagebox.showwarning("提示", "请先在「密钥管理」中生成或加载私钥。")
+                if not self.private_key_pem:
+                    QMessageBox.warning(self, "提示", "请先在「密钥管理」中生成或加载私钥。")
                     return
                 plaintext = crypto.decrypt_bytes_rsa(encrypted, self.private_key_pem)
 
             with open(out_path, "wb") as f:
                 f.write(plaintext)
 
-            self._log("[成功]", f"已解密: {os.path.basename(path)} → {os.path.basename(out_path)}")
-            self._set_status("● 解密完成", CLR["success"])
-            messagebox.showinfo("完成", f"文件已解密:\n{out_path}")
+            self._log(f"[成功] 已解密: {os.path.basename(path)} → {os.path.basename(out_path)}")
+            self._set_status("● 解密完成", "#a6e3a1")
+            QMessageBox.information(self, "完成", f"文件已解密:\n{out_path}")
         except crypto.AttemptsExhaustedError:
-            self._log("[错误]", f"文件自毁: {path} — 尝试次数耗尽!")
-            self._set_status("● 文件已销毁", CLR["error"])
-            messagebox.showerror("⚠ 文件已销毁", f"解密尝试次数已耗尽!\n\n{path}\n\n该文件已被安全销毁。")
+            self._log(f"[错误] 文件自毁: {path} — 尝试次数耗尽!")
+            self._set_status("● 文件已销毁", "#f38ba8")
+            QMessageBox.critical(self, "文件已销毁", f"解密尝试次数已耗尽!\n\n{path}\n\n该文件已被安全销毁。")
         except Exception as e:
-            messagebox.showerror("错误", f"解密失败:\n{e}")
-            self._log("[错误]", f"解密失败: {e}")
+            QMessageBox.critical(self, "错误", f"解密失败:\n{e}")
+            self._log(f"[错误] 解密失败: {e}")
 
     # ================================================================
-    # 文件夹加解密 — 事件处理
+    # 文件夹加解密 — 事件
     # ================================================================
 
-    def _on_folder_mode_change(self) -> None:
-        if self._folder_mode_var.get() == "password":
-            self._folder_password_frame.pack(fill="x", **PAD)
+    def _on_folder_mode_toggle(self):
+        self._folder_pwd_group.setVisible(self._folder_mode_pwd.isChecked())
+
+    def _on_pack_mode_toggle(self, checked: bool):
+        if checked:
+            self._src_group.setTitle("源 (加密:选文件夹 / 解密:选.mse文件)")
+            self._btn_src_file.setVisible(True)
         else:
-            self._folder_password_frame.pack_forget()
+            self._src_group.setTitle("源文件夹")
+            self._btn_src_file.setVisible(False)
 
-    def _on_pack_mode_change(self) -> None:
-        if self._folder_pack_var.get() == "single_file":
-            self._src_frame.configure(text="源 (加密:选文件夹 / 解密:选.mse文件)")
-            self._btn_browse_src_file.pack(side="right", padx=4)
-        else:
-            self._src_frame.configure(text="源文件夹")
-            self._btn_browse_src_file.pack_forget()
-
-    def _on_folder_disguise_change(self, _event=None) -> None:
-        pass  # 文件夹伪装 UI 较简单，仅用于传递选项
-
-    def _on_browse_src_file(self) -> None:
-        path = filedialog.askopenfilename(
-            title="选择加密文件",
-            filetypes=[("MSecret 加密文件", "*.mse"), ("所有文件", "*.*")],
+    def _on_browse_src_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择加密文件", "", "MSecret 加密文件 (*.mse);;所有文件 (*.*)"
         )
         if path:
-            self._folder_src_var.set(path)
+            self._folder_src_edit.setText(path)
 
-    def _on_browse_src_folder(self) -> None:
-        path = filedialog.askdirectory(title="选择源文件夹")
+    def _on_browse_src_folder(self):
+        path = QFileDialog.getExistingDirectory(self, "选择源文件夹")
         if path:
-            self._folder_src_var.set(path)
+            self._folder_src_edit.setText(path)
 
-    def _on_browse_dst_folder(self) -> None:
-        path = filedialog.askdirectory(title="选择输出文件夹")
+    def _on_browse_dst_folder(self):
+        path = QFileDialog.getExistingDirectory(self, "选择输出文件夹")
         if path:
-            self._folder_dst_var.set(path)
+            self._folder_dst_edit.setText(path)
 
-    def _on_encrypt_folder(self) -> None:
-        src = self._folder_src_var.get()
-        dst = self._folder_dst_var.get()
-        mode = self._folder_mode_var.get()
-        pack = self._folder_pack_var.get()
-        max_attempts = self._folder_attempts_var.get()
-        dk = self._disguise_name_to_key.get(self._folder_disguise_var.get(), "none")
+    def _on_encrypt_folder(self):
+        src = self._folder_src_edit.text()
+        dst = self._folder_dst_edit.text()
+        if not src or not dst:
+            QMessageBox.warning(self, "提示", "请选择源和目标。")
+            return
+        if src == dst:
+            QMessageBox.warning(self, "提示", "输出文件夹不能与源文件夹相同。")
+            return
+        if not os.path.isdir(src):
+            QMessageBox.warning(self, "提示", "加密时源必须是文件夹。")
+            return
+
+        mode_pwd = self._folder_mode_pwd.isChecked()
+        single = self._folder_pack_single.isChecked()
+        max_attempts = self._folder_attempts_spin.value()
+        dk = self._disguise_name_to_key.get(self._folder_disguise_combo.currentText(), "none")
         method = disguise.get_methods().get(dk, {})
         suffix = method.get("suffix", ".mse") or ".dat"
 
-        if not src or not dst:
-            messagebox.showwarning("提示", "请选择源和目标。")
-            return
-        if src == dst:
-            messagebox.showwarning("提示", "输出文件夹不能与源文件夹相同。")
-            return
-        if not os.path.isdir(src):
-            messagebox.showwarning("提示", "加密时源必须是文件夹。")
-            return
-
-        if pack == "single_file":
-            src_name = os.path.basename(src.rstrip(os.sep))
-            out_file = os.path.join(dst, src_name + suffix)
-            if mode == "password":
-                pwd = self._folder_password_var.get()
+        if single:
+            if mode_pwd:
+                pwd = self._folder_password_edit.text()
                 if not pwd:
-                    messagebox.showwarning("提示", "请输入密码。")
+                    QMessageBox.warning(self, "提示", "请输入密码。")
                     return
-                self._run_single_file_task(
-                    lambda cb: crypto.encrypt_folder_to_file_password(
-                        src, out_file, pwd, cb, max_attempts=max_attempts
-                    ) if dk == "none" else self._disguise_single(
-                        src, out_file, pwd, None, mode, dk, method, max_attempts, cb
-                    ), "加密打包")
-            else:
-                if self.public_key_pem is None:
-                    messagebox.showwarning("提示", "请先在「密钥管理」中生成或加载公钥。")
-                    return
-                self._run_single_file_task(
-                    lambda cb: crypto.encrypt_folder_to_file_rsa(
-                        src, out_file, self.public_key_pem, cb, max_attempts=max_attempts  # type: ignore[arg-type]
-                    ) if dk == "none" else self._disguise_single(
-                        src, out_file, None, self.public_key_pem, mode, dk, method, max_attempts, cb
-                    ), "加密打包")
+            elif not self.public_key_pem:
+                QMessageBox.warning(self, "提示", "请先在「密钥管理」中生成或加载公钥。")
+                return
+
+            out_file = os.path.join(dst, os.path.basename(src.rstrip(os.sep)) + suffix)
+            self._run_folder_task(
+                lambda cb: self._encrypt_single(src, out_file, mode_pwd, max_attempts, dk, method, cb),
+                "加密打包"
+            )
         else:
-            if mode == "password":
-                pwd = self._folder_password_var.get()
+            if mode_pwd:
+                pwd = self._folder_password_edit.text()
                 if not pwd:
-                    messagebox.showwarning("提示", "请输入密码。")
+                    QMessageBox.warning(self, "提示", "请输入密码。")
                     return
                 self._run_folder_task(
-                    lambda cb: crypto.encrypt_folder_password(
-                        src, dst, pwd, cb, max_attempts=max_attempts
-                    ) if dk == "none" else self._disguise_folder(
-                        src, dst, pwd, None, mode, dk, method, max_attempts, cb
-                    ), "加密")
+                    lambda cb: self._encrypt_per_file(src, dst, pwd, None, max_attempts, dk, method, cb),
+                    "加密"
+                )
             else:
-                if self.public_key_pem is None:
-                    messagebox.showwarning("提示", "请先在「密钥管理」中生成或加载公钥。")
+                if not self.public_key_pem:
+                    QMessageBox.warning(self, "提示", "请先在「密钥管理」中生成或加载公钥。")
                     return
                 self._run_folder_task(
-                    lambda cb: crypto.encrypt_folder_rsa(
-                        src, dst, self.public_key_pem, cb, max_attempts=max_attempts  # type: ignore[arg-type]
-                    ) if dk == "none" else self._disguise_folder(
-                        src, dst, None, self.public_key_pem, mode, dk, method, max_attempts, cb
-                    ), "加密")
+                    lambda cb: self._encrypt_per_file(src, dst, None, self.public_key_pem, max_attempts, dk, method, cb),
+                    "加密"
+                )
 
-    def _disguise_single(self, src, out_file, pwd, pub_pem, mode, dk, method, max_attempts, cb):
-        """单文件打包 + 伪装。先打包加密到临时文件，再伪装写入目标。"""
-        import tempfile as _tmp
-        tmp_enc = _tmp.mktemp(suffix=".mse")
+    def _encrypt_single(self, src, out_file, mode_pwd, max_attempts, dk, method, cb):
+        """单文件打包 + 伪装（后台调用）。"""
+        tmp_enc = tempfile.mktemp(suffix=".mse")
         try:
-            if mode == "password":
+            if mode_pwd:
+                pwd = self._folder_password_edit.text()
                 crypto.encrypt_folder_to_file_password(src, tmp_enc, pwd, None, max_attempts)
             else:
-                crypto.encrypt_folder_to_file_rsa(src, tmp_enc, pub_pem, None, max_attempts)  # type: ignore[arg-type]
+                crypto.encrypt_folder_to_file_rsa(src, tmp_enc, self.public_key_pem, None, max_attempts)  # type: ignore[arg-type]
             with open(tmp_enc, "rb") as f:
                 encrypted = f.read()
-            if method.get("embed"):
+            if dk != "none" and method.get("embed"):
                 method["embed"](encrypted, None, out_file)  # type: ignore[arg-type]
+            else:
+                with open(out_file, "wb") as f:
+                    f.write(encrypted)
         finally:
             if os.path.exists(tmp_enc):
                 os.remove(tmp_enc)
-            if cb:
-                cb(2, 2)
+        if cb:
+            cb(2, 2)
 
-    def _disguise_folder(self, src, dst, pwd, pub_pem, mode, dk, method, max_attempts, cb):
+    def _encrypt_per_file(self, src, dst, pwd, pub_pem, max_attempts, dk, method, cb):
         """逐文件加密 + 伪装，返回结果列表。"""
         suffix = method.get("suffix", ".mse") or ".dat"
         files = []
@@ -930,11 +1021,11 @@ class MSecretApp:
         for idx, (fp, out) in enumerate(files, 1):
             os.makedirs(os.path.dirname(out), exist_ok=True)
             try:
-                if mode == "password":
+                if pwd:
                     encrypted = crypto.encrypt_file_password_to_bytes(fp, pwd, max_attempts)
                 else:
                     encrypted = crypto.encrypt_file_rsa_to_bytes(fp, pub_pem, max_attempts)
-                if method.get("embed"):
+                if dk != "none" and method.get("embed"):
                     method["embed"](encrypted, None, out)  # type: ignore[arg-type]
                 else:
                     with open(out, "wb") as wf:
@@ -946,157 +1037,133 @@ class MSecretApp:
                 cb(idx, total)
         return results
 
-    def _on_decrypt_folder(self) -> None:
-        src = self._folder_src_var.get()
-        dst = self._folder_dst_var.get()
-        mode = self._folder_mode_var.get()
-        pack = self._folder_pack_var.get()
-
+    def _on_decrypt_folder(self):
+        src = self._folder_src_edit.text()
+        dst = self._folder_dst_edit.text()
         if not src or not dst:
-            messagebox.showwarning("提示", "请选择源和目标。")
+            QMessageBox.warning(self, "提示", "请选择源和目标。")
             return
         if src == dst:
-            messagebox.showwarning("提示", "输出文件夹不能与源文件夹相同。")
+            QMessageBox.warning(self, "提示", "输出文件夹不能与源文件夹相同。")
             return
 
-        if pack == "single_file":
+        mode_pwd = self._folder_mode_pwd.isChecked()
+        single = self._folder_pack_single.isChecked()
+
+        if single:
             if not os.path.isfile(src):
-                messagebox.showwarning("提示", "打包解密时，源必须是加密文件。")
+                QMessageBox.warning(self, "提示", "打包解密时，源必须是加密文件。")
                 return
-            if mode == "password":
-                pwd = self._folder_password_var.get()
+            if mode_pwd:
+                pwd = self._folder_password_edit.text()
                 if not pwd:
-                    messagebox.showwarning("提示", "请输入密码。")
+                    QMessageBox.warning(self, "提示", "请输入密码。")
                     return
-                self._run_single_file_task(
-                    lambda cb: crypto.decrypt_folder_from_file_password(src, dst, pwd, cb),
-                    "解密解包")
-            else:
-                if self.private_key_pem is None:
-                    messagebox.showwarning("提示", "请先在「密钥管理」中生成或加载私钥。")
-                    return
-                self._run_single_file_task(
-                    lambda cb: crypto.decrypt_folder_from_file_rsa(
-                        src, dst, self.private_key_pem, None, cb  # type: ignore[arg-type]
-                    ), "解密解包")
+            elif not self.private_key_pem:
+                QMessageBox.warning(self, "提示", "请先在「密钥管理」中生成或加载私钥。")
+                return
+
+            self._run_folder_task(
+                lambda cb: self._decrypt_single(src, dst, mode_pwd, cb), "解密解包"
+            )
         else:
-            if mode == "password":
-                pwd = self._folder_password_var.get()
+            if mode_pwd:
+                pwd = self._folder_password_edit.text()
                 if not pwd:
-                    messagebox.showwarning("提示", "请输入密码。")
+                    QMessageBox.warning(self, "提示", "请输入密码。")
                     return
                 self._run_folder_task(
-                    lambda cb: crypto.decrypt_folder_password(src, dst, pwd, cb), "解密")
+                    lambda cb: crypto.decrypt_folder_password(src, dst, pwd, cb), "解密"
+                )
             else:
-                if self.private_key_pem is None:
-                    messagebox.showwarning("提示", "请先在「密钥管理」中生成或加载私钥。")
+                if not self.private_key_pem:
+                    QMessageBox.warning(self, "提示", "请先在「密钥管理」中生成或加载私钥。")
                     return
                 self._run_folder_task(
                     lambda cb: crypto.decrypt_folder_rsa(
                         src, dst, self.private_key_pem, None, cb  # type: ignore[arg-type]
-                    ), "解密")
+                    ), "解密"
+                )
 
-    def _run_folder_task(self, task_fn, action_name: str) -> None:
-        def _progress(current: int, total: int) -> None:
-            pct = int(current / total * 100) if total > 0 else 0
-            self.root.after(0, lambda: self._folder_progress.configure(
-                maximum=total, value=current))
-            self.root.after(0, lambda: self._folder_progress_var.set(
-                f"{current}/{total}  ({pct}%)"))
+    def _decrypt_single(self, src, dst, mode_pwd, cb):
+        """单文件解包（后台调用）。"""
+        if mode_pwd:
+            pwd = self._folder_password_edit.text()
+            crypto.decrypt_folder_from_file_password(src, dst, pwd, cb)
+        else:
+            crypto.decrypt_folder_from_file_rsa(src, dst, self.private_key_pem, None, cb)  # type: ignore[arg-type]
 
-        def _task() -> None:
-            try:
-                self.root.after(0, lambda: self._set_status(f"● 正在{action_name}...", CLR["accent"]))
-                results = task_fn(_progress)
-                ok = sum(1 for _, dst in results if not str(dst).startswith("[解密失败"))
-                fail = len(results) - ok
-                self.root.after(0, lambda: self._log(
-                    "[成功]", f"文件夹{action_name}完成: {ok} 成功, {fail} 失败"
-                ))
-                self.root.after(0, lambda: self._set_status(f"● {action_name}完成", CLR["success"]))
-                self.root.after(0, lambda: messagebox.showinfo(
-                    "完成", f"文件夹{action_name}完成:\n{ok} 成功, {fail} 失败"
-                ))
-            except Exception as e:
-                self.root.after(0, lambda: self._log("[错误]", f"文件夹{action_name}失败: {e}"))
-                self.root.after(0, lambda: messagebox.showerror("错误", str(e)))
-                self.root.after(0, lambda: self._set_status(f"● {action_name}失败", CLR["error"]))
-            finally:
-                self.root.after(0, lambda: self._folder_progress.configure(value=0))
-                self.root.after(0, lambda: self._folder_progress_var.set(""))
+    def _run_folder_task(self, task_fn, action_name: str):
+        self._set_status(f"● 正在{action_name}...", "#89b4fa")
+        self._folder_progress.setVisible(True)
+        self._folder_progress_label.setText("")
 
-        threading.Thread(target=_task, daemon=True).start()
+        self._worker = WorkerThread(task_fn)
+        self._worker.progress.connect(lambda c, t: (
+            self._folder_progress.setMaximum(t),
+            self._folder_progress.setValue(c),
+            self._folder_progress_label.setText(f"{c}/{t}")
+        ))
+        self._worker.finished.connect(lambda results: (
+            self._on_folder_done(results, action_name)
+        ))
+        self._worker.error_occurred.connect(lambda e: (
+            self._log(f"[错误] 文件夹{action_name}失败: {e}"),
+            QMessageBox.critical(self, "错误", e),
+            self._set_status(f"● {action_name}失败", "#f38ba8"),
+            self._folder_progress.setVisible(False),
+            self._folder_progress_label.setText("")
+        ))
+        self._worker.start()
 
-    def _run_single_file_task(self, task_fn, action_name: str) -> None:
-        def _progress(current: int, total: int) -> None:
-            steps = ["打包中...", f"{action_name}中..."]
-            self.root.after(0, lambda: self._folder_progress.configure(
-                maximum=total, value=current))
-            pct = int(current / total * 100) if total > 0 else 0
-            label = steps[current] if current < len(steps) else f"{current}/{total}"
-            self.root.after(0, lambda: self._folder_progress_var.set(f"{label} ({pct}%)"))
-
-        def _task() -> None:
-            try:
-                self.root.after(0, lambda: self._set_status(f"● 正在{action_name}...", CLR["accent"]))
-                task_fn(_progress)
-                self.root.after(0, lambda: self._log("[成功]", f"文件夹{action_name}完成。"))
-                self.root.after(0, lambda: self._set_status(f"● {action_name}完成", CLR["success"]))
-                self.root.after(0, lambda: messagebox.showinfo("完成", f"文件夹{action_name}完成。"))
-            except Exception as e:
-                self.root.after(0, lambda: self._log("[错误]", f"文件夹{action_name}失败: {e}"))
-                self.root.after(0, lambda: messagebox.showerror("错误", str(e)))
-                self.root.after(0, lambda: self._set_status(f"● {action_name}失败", CLR["error"]))
-            finally:
-                self.root.after(0, lambda: self._folder_progress.configure(value=0))
-                self.root.after(0, lambda: self._folder_progress_var.set(""))
-
-        threading.Thread(target=_task, daemon=True).start()
+    def _on_folder_done(self, results, action_name: str):
+        self._folder_progress.setVisible(False)
+        self._folder_progress.setValue(0)
+        self._folder_progress_label.setText("")
+        if isinstance(results, list):
+            ok = sum(1 for _, dst in results if not str(dst).startswith("[解密失败"))
+            fail = len(results) - ok
+            self._log(f"[成功] 文件夹{action_name}完成: {ok} 成功, {fail} 失败")
+            self._set_status(f"● {action_name}完成", "#a6e3a1")
+            QMessageBox.information(self, "完成", f"文件夹{action_name}完成:\n{ok} 成功, {fail} 失败")
+        else:
+            self._log(f"[成功] 文件夹{action_name}完成。")
+            self._set_status(f"● {action_name}完成", "#a6e3a1")
+            QMessageBox.information(self, "完成", f"文件夹{action_name}完成。")
 
     # ================================================================
     # 辅助
     # ================================================================
 
     def _prompt_password(self, prompt: str) -> str | None:
-        dialog = tk.Toplevel(self.root)
-        dialog.title("输入密码")
-        dialog.geometry("360x160")
-        dialog.transient(self.root)
-        dialog.grab_set()
-        dialog.resizable(False, False)
-        dialog.configure(bg=CLR["bg"])
+        from PySide6.QtWidgets import QInputDialog
+        text, ok = QInputDialog.getText(
+            self, "输入密码", prompt, QLineEdit.EchoMode.Password
+        )
+        return text if ok else None
 
-        ttk.Label(dialog, text=prompt).pack(**PAD)
-        var = tk.StringVar()
-        entry = ttk.Entry(dialog, textvariable=var, show="*", width=38)
-        entry.pack(**PAD)
-        entry.focus_set()
 
-        result: list[str | None] = [None]
+def _hsep() -> QFrame:
+    f = QFrame()
+    f.setFrameShape(QFrame.Shape.HLine)
+    f.setStyleSheet("color: #45475a;")
+    return f
 
-        def _ok() -> None:
-            result[0] = var.get()
-            dialog.destroy()
 
-        def _cancel() -> None:
-            result[0] = None
-            dialog.destroy()
-
-        btn_frame = ttk.Frame(dialog)
-        btn_frame.pack(**PAD)
-        ttk.Button(btn_frame, text="确定", style="Accent.TButton", command=_ok).pack(side="left", padx=4)
-        ttk.Button(btn_frame, text="取消", command=_cancel).pack(side="left", padx=4)
-
-        dialog.bind("<Return>", lambda _e: _ok())
-        dialog.bind("<Escape>", lambda _e: _cancel())
-        dialog.wait_window()
-        return result[0]
+def _vsep() -> QFrame:
+    f = QFrame()
+    f.setFrameShape(QFrame.Shape.VLine)
+    f.setStyleSheet("color: #45475a;")
+    return f
 
 
 def main() -> None:
-    root = tk.Tk()
-    MSecretApp(root)
-    root.mainloop()
+    import sys
+    app = QApplication(sys.argv)
+    app.setStyleSheet(QSS)
+    window = MSecretWindow()
+    window.show()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
