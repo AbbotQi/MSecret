@@ -221,7 +221,6 @@ class MSecretWindow(QMainWindow):
 
         # 生成
         gen = QGroupBox("生成密钥对")
-        gen.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         g1 = QVBoxLayout(gen)
         g1.addWidget(QPushButton("生成 RSA-4096 密钥对",
             toolTip="生成一对新的 4096 位 RSA 密钥，用于非对称加解密",
@@ -238,7 +237,6 @@ class MSecretWindow(QMainWindow):
 
         # 保存
         save = QGroupBox("保存密钥")
-        save.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         g2 = QVBoxLayout(save)
         g2.addWidget(QPushButton("保存私钥",
             toolTip="将私钥导出为 PEM 文件，可设密码保护", clicked=self._on_save_private))
@@ -255,7 +253,6 @@ class MSecretWindow(QMainWindow):
 
         # 加载
         load = QGroupBox("加载密钥")
-        load.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         g3 = QVBoxLayout(load)
         g3.addWidget(QPushButton("加载私钥",
             toolTip="从 PEM 文件加载私钥到内存", clicked=self._on_load_private))
