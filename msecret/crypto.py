@@ -41,7 +41,8 @@ FLAG_COMPRESSED = 0x01
 
 AES_KEY_SIZE = 32
 NONCE_SIZE = 12
-SALT_SIZE = 32  # Argon2 推荐 ≥128-bit salt
+SALT_SIZE = 32       # V3: Argon2 推荐 ≥256-bit salt
+SALT_SIZE_LEGACY = 16  # V1/V2: 128-bit salt
 PBKDF2_ITERATIONS = 600_000
 
 ARGON2_TIME = 3
@@ -174,7 +175,8 @@ def _read_header(f) -> dict:
         remaining = struct.unpack("B", f.read(_REMAINING_LEN))[0]
 
     if mode == MODE_PASSWORD:
-        salt = f.read(SALT_SIZE)
+        salt_len = SALT_SIZE if version >= 3 else SALT_SIZE_LEGACY
+        salt = f.read(salt_len)
         nonce = f.read(NONCE_SIZE)
         return {"version": version, "mode": mode, "kdf": kdf, "flags": flags,
                 "max_attempts": max_attempts, "remaining": remaining,
