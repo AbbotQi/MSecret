@@ -50,14 +50,16 @@ QMainWindow, QWidget {
 QTabWidget::pane {
     border: 1px solid #45475a;
     background: #1e1e2e;
-    margin-top: -1px;
+    margin-top: 0px;
+}
+QTabBar {
+    background: #2e2e42;
 }
 QTabBar::tab {
     background: #2e2e42;
     color: #cdd6f4;
     padding: 10px 22px;
-    border: 1px solid #45475a;
-    border-bottom: none;
+    border: none;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
     margin-right: 2px;
