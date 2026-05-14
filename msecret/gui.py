@@ -1,6 +1,6 @@
 """MSecret GUI — PySide6 Qt 加解密图形界面。"""
 
-import os, shutil, tempfile, threading, time
+import os, shutil, subprocess, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QSettings
@@ -604,7 +604,13 @@ class MSecretWindow(QMainWindow):
             if name.endswith(sfx): name = name[:-len(sfx)]; break
         tmp_path = os.path.join(self._preview_dir, name)
         with open(tmp_path, "wb") as f: f.write(data)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(tmp_path))
+        # 在文件管理器中打开并选中文件
+        if os.name == "nt":
+            subprocess.Popen(["explorer", "/select,", tmp_path], shell=True)
+        else:
+            is_mac = hasattr(os, "uname") and os.uname().sysname == "Darwin"
+            subprocess.Popen(["open", "-R", tmp_path] if is_mac
+                             else ["xdg-open", os.path.dirname(tmp_path)])
 
     # ================================================================
     # 密钥事件
@@ -925,7 +931,10 @@ class MSecretWindow(QMainWindow):
                 ed = os.path.join(self._preview_dir, base)
                 os.makedirs(ed, exist_ok=True)
                 with _tf.open(fileobj=_io.BytesIO(pt), mode="r") as tar: tar.extractall(path=ed)
-                QDesktopServices.openUrl(QUrl.fromLocalFile(ed))
+                if os.name == "nt":
+                    subprocess.Popen(["explorer", ed], shell=True)
+                else:
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(ed))
                 self._log(f"[成功] 预览文件夹: {os.path.basename(src)}"); self._status("● 预览就绪", "#a6e3a1")
             else:
                 QMessageBox.information(self, "提示", "逐文件模式请切换到「文件加解密」标签页预览单个文件。")
