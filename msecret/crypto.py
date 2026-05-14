@@ -10,7 +10,9 @@ import io
 import os
 import struct
 import tarfile
+import threading
 import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes, serialization
@@ -660,3 +662,135 @@ def _collect_encrypted_files(input_dir: str, output_dir: str) -> list[tuple[str,
                 dst = os.path.join(output_dir, rel[:-4])
                 pairs.append((src, dst))
     return pairs
+
+
+# ---------- 文件夹 — 并行 ----------
+
+def _parallel_workers(files: list, max_workers: int | None = None) -> int:
+    n = len(files)
+    if max_workers is None:
+        max_workers = min(os.cpu_count() or 4, n, 8)
+    return max(1, min(max_workers, n))
+
+
+def encrypt_folder_password_parallel(
+    input_dir: str, output_dir: str, password: str,
+    progress_callback=None, max_attempts: int = 0, compress: bool = True,
+    workers: int | None = None,
+) -> list[tuple[str, str]]:
+    files = _collect_files(input_dir, output_dir)
+    total = len(files)
+    w = _parallel_workers(files, workers)
+    results = []
+    lock = threading.Lock()
+    done = 0
+
+    def _task(src, dst):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        try:
+            encrypt_file_password(src, dst, password, max_attempts, compress)
+            return (src, dst)
+        except Exception as e:
+            return (src, f"[加密失败] {e}")
+
+    with ThreadPoolExecutor(max_workers=w) as ex:
+        futs = {ex.submit(_task, s, d): (s, d) for s, d in files}
+        for _f in as_completed(futs):
+            r = _f.result()
+            with lock:
+                results.append(r)
+                done += 1
+                if progress_callback: progress_callback(done, total)
+    return results
+
+
+def encrypt_folder_rsa_parallel(
+    input_dir: str, output_dir: str, public_key_pem: bytes,
+    progress_callback=None, max_attempts: int = 0, compress: bool = True,
+    workers: int | None = None,
+) -> list[tuple[str, str]]:
+    files = _collect_files(input_dir, output_dir)
+    total = len(files)
+    w = _parallel_workers(files, workers)
+    results = []
+    lock = threading.Lock()
+    done = 0
+
+    def _task(src, dst):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        try:
+            encrypt_file_rsa(src, dst, public_key_pem, max_attempts, compress)
+            return (src, dst)
+        except Exception as e:
+            return (src, f"[加密失败] {e}")
+
+    with ThreadPoolExecutor(max_workers=w) as ex:
+        futs = {ex.submit(_task, s, d): (s, d) for s, d in files}
+        for _f in as_completed(futs):
+            r = _f.result()
+            with lock:
+                results.append(r)
+                done += 1
+                if progress_callback: progress_callback(done, total)
+    return results
+
+
+def decrypt_folder_password_parallel(
+    input_dir: str, output_dir: str, password: str,
+    progress_callback=None, workers: int | None = None,
+) -> list[tuple[str, str]]:
+    files = _collect_encrypted_files(input_dir, output_dir)
+    total = len(files)
+    w = _parallel_workers(files, workers)
+    results = []
+    lock = threading.Lock()
+    done = 0
+
+    def _task(src, dst):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        try:
+            decrypt_file_password(src, dst, password)
+            return (src, dst)
+        except Exception as e:
+            return (src, f"[解密失败] {e}")
+
+    with ThreadPoolExecutor(max_workers=w) as ex:
+        futs = {ex.submit(_task, s, d): (s, d) for s, d in files}
+        for _f in as_completed(futs):
+            r = _f.result()
+            with lock:
+                results.append(r)
+                done += 1
+                if progress_callback: progress_callback(done, total)
+    return results
+
+
+def decrypt_folder_rsa_parallel(
+    input_dir: str, output_dir: str, private_key_pem: bytes,
+    key_password: str | None = None, progress_callback=None,
+    workers: int | None = None,
+) -> list[tuple[str, str]]:
+    files = _collect_encrypted_files(input_dir, output_dir)
+    total = len(files)
+    w = _parallel_workers(files, workers)
+    results = []
+    lock = threading.Lock()
+    done = 0
+
+    def _task(src, dst):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        try:
+            decrypt_file_rsa(src, dst, private_key_pem, key_password)
+            return (src, dst)
+        except Exception as e:
+            return (src, f"[解密失败] {e}")
+
+    with ThreadPoolExecutor(max_workers=w) as ex:
+        futs = {ex.submit(_task, s, d): (s, d) for s, d in files}
+        for _f in as_completed(futs):
+            r = _f.result()
+            with lock:
+                results.append(r)
+                done += 1
+                if progress_callback: progress_callback(done, total)
+    return results

@@ -3,6 +3,7 @@
 import os
 import shutil
 import tempfile
+import threading
 import time
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl
@@ -874,14 +875,20 @@ class MSecretWindow(QMainWindow):
         if cb: cb(2, 2)
 
     def _enc_multi(self, src, dst, pwd, pub_pem, max_att, dk, m, cb):
+        """并行逐文件加密 + 伪装。"""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
         sfx = m.get("suffix", ".mse") or ".dat"
         flist = []
         for root, _, files in os.walk(src):
             for fn in files:
                 fp = os.path.join(root, fn)
                 flist.append((fp, os.path.join(dst, os.path.relpath(fp, src) + sfx)))
-        total = len(flist); results = []
-        for i, (fp, out) in enumerate(flist, 1):
+        total = len(flist)
+        w = min(os.cpu_count() or 4, total, 8) if total > 1 else 1
+        results = [None] * total
+        lock = threading.Lock(); done = 0
+
+        def _task(idx, fp, out):
             os.makedirs(os.path.dirname(out), exist_ok=True)
             try:
                 enc = crypto.encrypt_file_password_to_bytes(fp, pwd, max_att, compress=True) if pwd \
@@ -890,10 +897,18 @@ class MSecretWindow(QMainWindow):
                     m["embed"](enc, None, out)  # type: ignore[arg-type]
                 else:
                     with open(out, "wb") as f: f.write(enc)
-                results.append((fp, out))
+                return (idx, (fp, out))
             except Exception as e:
-                results.append((fp, f"[加密失败] {e}"))
-            if cb: cb(i, total)
+                return (idx, (fp, f"[加密失败] {e}"))
+
+        with ThreadPoolExecutor(max_workers=w) as ex:
+            futs = {ex.submit(_task, i, fp, out): i for i, (fp, out) in enumerate(flist)}
+            for _f in as_completed(futs):
+                idx, r = _f.result()
+                with lock:
+                    results[idx] = r
+                    done += 1
+                    if cb: cb(done, total)
         return results
 
     def _on_decrypt_folder(self):
@@ -915,11 +930,11 @@ class MSecretWindow(QMainWindow):
             if pwd_mode:
                 pw = self._d_pwd.text()
                 if not pw: return QMessageBox.warning(self, "提示", "请输入密码。")
-                self._run_task(lambda cb: crypto.decrypt_folder_password(src, dst, pw, cb), "解密")
+                self._run_task(lambda cb: crypto.decrypt_folder_password_parallel(src, dst, pw, cb), "解密")
             else:
                 if not self.private_key_pem:
                     return QMessageBox.warning(self, "提示", "请先生成或加载私钥。")
-                self._run_task(lambda cb: crypto.decrypt_folder_rsa(
+                self._run_task(lambda cb: crypto.decrypt_folder_rsa_parallel(
                     src, dst, self.private_key_pem, None, cb  # type: ignore[arg-type]
                 ), "解密")
 
