@@ -19,8 +19,12 @@ from msecret import crypto, disguise, key_manager
 # ---------- QSS ----------
 
 QSS = """
-QMainWindow, QWidget {
+QMainWindow {
     background-color: #1e1e2e; color: #cdd6f4;
+    font-family: "Microsoft YaHei"; font-size: 13px;
+}
+QWidget {
+    color: #cdd6f4;
     font-family: "Microsoft YaHei"; font-size: 13px;
 }
 QWidget#topArea { background-color: #2e2e42; }
