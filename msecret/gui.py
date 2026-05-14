@@ -47,6 +47,12 @@ QMainWindow, QWidget {
     font-family: "Microsoft YaHei";
     font-size: 13px;
 }
+QWidget#topArea {
+    background-color: #2e2e42;
+}
+QTabWidget {
+    background-color: #2e2e42;
+}
 QTabWidget::pane {
     border: 1px solid #45475a;
     background: #1e1e2e;
@@ -291,7 +297,12 @@ class MSecretWindow(QMainWindow):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(6)
 
-        # 标题栏
+        # 顶部区域: 标题栏 + 标签页 (统一 #2e2e42 背景)
+        top_area = QWidget(objectName="topArea")
+        top_layout = QVBoxLayout(top_area)
+        top_layout.setContentsMargins(0, 0, 0, 0)
+        top_layout.setSpacing(0)
+
         banner = QFrame(objectName="banner")
         banner.setFixedHeight(46)
         bl = QHBoxLayout(banner)
@@ -299,14 +310,15 @@ class MSecretWindow(QMainWindow):
         bl.addWidget(QLabel("MSecret", objectName="titleLabel"))
         bl.addWidget(QLabel("文件与文件夹加解密工具", objectName="subtitleLabel"))
         bl.addStretch()
-        root.addWidget(banner)
+        top_layout.addWidget(banner)
 
-        # Notebook
         tabs = QTabWidget()
         tabs.addTab(self._build_key_tab(), "  密钥管理  ")
         tabs.addTab(self._build_file_tab(), "  文件加解密  ")
         tabs.addTab(self._build_folder_tab(), "  文件夹加解密  ")
-        root.addWidget(tabs)
+        top_layout.addWidget(tabs)
+
+        root.addWidget(top_area)
 
         # 日志
         log_group = QGroupBox("日志")
@@ -337,23 +349,27 @@ class MSecretWindow(QMainWindow):
 
         # 栏 1 — 生成
         gen = QGroupBox("生成密钥对")
+        gen.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         g1 = QVBoxLayout(gen)
         btn_gen = QPushButton("生成 RSA-4096 密钥对")
         btn_gen.clicked.connect(self._on_generate_keys)
         g1.addWidget(btn_gen)
         self._key_info_label = QLabel("尚未生成或加载密钥")
         self._key_info_label.setWordWrap(True)
+        self._key_info_label.setMinimumHeight(36)
         self._key_info_label.setStyleSheet("color: #9399b2; font-size: 12px;")
         g1.addWidget(self._key_info_label)
         self._key_progress = QProgressBar()
-        self._key_progress.setRange(0, 0)  # indeterminate
+        self._key_progress.setRange(0, 0)
         self._key_progress.setVisible(False)
+        self._key_progress.setFixedHeight(8)
         g1.addWidget(self._key_progress)
         g1.addStretch()
-        cols.addWidget(gen)
+        cols.addWidget(gen, 1)
 
         # 栏 2 — 保存
         save = QGroupBox("保存密钥到文件")
+        save.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         g2 = QVBoxLayout(save)
         g2.addWidget(QPushButton("保存私钥", clicked=self._on_save_private))
         g2.addWidget(QPushButton("保存公钥", clicked=self._on_save_public))
@@ -363,10 +379,11 @@ class MSecretWindow(QMainWindow):
         self._key_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
         g2.addWidget(self._key_password_edit)
         g2.addStretch()
-        cols.addWidget(save)
+        cols.addWidget(save, 1)
 
         # 栏 3 — 加载
         load = QGroupBox("从文件加载密钥")
+        load.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         g3 = QVBoxLayout(load)
         g3.addWidget(QPushButton("加载私钥", clicked=self._on_load_private))
         g3.addWidget(QPushButton("加载公钥", clicked=self._on_load_public))
@@ -374,9 +391,10 @@ class MSecretWindow(QMainWindow):
         self._loaded_status_label = QLabel("私钥: ✗    公钥: ✗")
         g3.addWidget(self._loaded_status_label)
         g3.addStretch()
-        cols.addWidget(load)
+        cols.addWidget(load, 1)
 
         layout.addLayout(cols)
+        layout.addStretch()
         return page
 
     # ================================================================
