@@ -1,1 +1,2 @@
 cryptography>=41.0.0
+# Pillow>=10.0.0  # 可选: 用于 LSB 像素隐写伪装

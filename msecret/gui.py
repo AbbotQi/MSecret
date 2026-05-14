@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from msecret import crypto, key_manager
+from msecret import crypto, disguise, key_manager
 
 # ---------- 主题配色 ----------
 
@@ -289,6 +289,37 @@ class MSecretApp:
         ttk.Spinbox(attempts_frame, from_=0, to=255, textvariable=self._file_attempts_var,
                     width=5).pack(side="left", padx=6)
 
+        # 伪装方式
+        disguise_frame = ttk.Frame(parent)
+        disguise_frame.pack(fill="x", **PAD)
+        ttk.Label(disguise_frame, text="伪装方式:").pack(side="left")
+        methods = disguise.get_methods()
+        self._file_disguise_var = tk.StringVar(value="无伪装")
+        self._file_disguise_combo = ttk.Combobox(
+            disguise_frame, textvariable=self._file_disguise_var,
+            values=[m["name"] for m in methods.values()],
+            state="readonly", width=16,
+        )
+        self._file_disguise_combo.pack(side="left", padx=6)
+        self._file_disguise_combo.bind("<<ComboboxSelected>>", self._on_file_disguise_change)
+        self._disguise_name_to_key = {m["name"]: k for k, m in methods.items()}
+
+        # 载体文件
+        self._file_carrier_frame = ttk.Frame(parent)
+        ttk.Label(self._file_carrier_frame, text="载体文件:").pack(side="left")
+        self._file_carrier_var = tk.StringVar()
+        ttk.Entry(self._file_carrier_frame, textvariable=self._file_carrier_var,
+                  width=30).pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(self._file_carrier_frame, text="浏览", command=self._on_browse_file_carrier,
+                   style="Accent.TButton").pack(side="right", padx=4)
+        self._file_carrier_label = ttk.Label(parent, text="", font=FONT_SMALL,
+                                             foreground=CLR["warn"])
+
+        # 输出提示
+        self._file_output_var = tk.StringVar()
+        ttk.Label(parent, textvariable=self._file_output_var, foreground=CLR["fg_dim"],
+                  font=FONT_SMALL).pack(anchor="w", padx=10, pady=(4, 0))
+
         # 操作按钮
         btn_frame = ttk.Frame(parent)
         btn_frame.pack(fill="x", **PAD)
@@ -368,6 +399,19 @@ class MSecretApp:
         self._folder_attempts_var = tk.IntVar(value=0)
         ttk.Spinbox(attempts_frame, from_=0, to=255, textvariable=self._folder_attempts_var,
                     width=5).pack(side="left", padx=6)
+
+        # 伪装方式
+        folder_disguise_frame = ttk.Frame(parent)
+        folder_disguise_frame.pack(fill="x", **PAD)
+        ttk.Label(folder_disguise_frame, text="伪装方式:").pack(side="left")
+        self._folder_disguise_var = tk.StringVar(value="无伪装")
+        self._folder_disguise_combo = ttk.Combobox(
+            folder_disguise_frame, textvariable=self._folder_disguise_var,
+            values=[m["name"] for m in disguise.get_methods().values()],
+            state="readonly", width=16,
+        )
+        self._folder_disguise_combo.pack(side="left", padx=6)
+        self._folder_disguise_combo.bind("<<ComboboxSelected>>", self._on_folder_disguise_change)
 
         # 操作按钮
         btn_frame = ttk.Frame(parent)
@@ -614,10 +658,41 @@ class MSecretApp:
         if not path:
             self._file_output_var.set("")
             return
-        if path.endswith(".mse"):
-            self._file_output_var.set(f"→ 解密输出: {path[:-4]}")
+        dk = self._disguise_name_to_key.get(self._file_disguise_var.get(), "none")
+        method = disguise.get_methods().get(dk, {})
+        suffix = method.get("suffix", ".mse") or ".dat"
+        if path.endswith(suffix) or path.endswith(".mse"):
+            self._file_output_var.set(f"→ 解密输出: {path[:path.rfind('.')]}")
         else:
-            self._file_output_var.set(f"→ 加密输出: {path}.mse")
+            self._file_output_var.set(f"→ 加密输出: {path}{suffix}")
+
+    # ---- 伪装事件 ----
+
+    def _on_file_disguise_change(self, _event=None) -> None:
+        dk = self._disguise_name_to_key.get(self._file_disguise_var.get(), "none")
+        method = disguise.get_methods().get(dk, {})
+        if method.get("needs_carrier"):
+            self._file_carrier_frame.pack(fill="x", **PAD)
+        else:
+            self._file_carrier_frame.pack_forget()
+            self._file_carrier_label.pack_forget()
+        self._update_file_output_hint()
+
+    def _on_browse_file_carrier(self) -> None:
+        dk = self._disguise_name_to_key.get(self._file_disguise_var.get(), "none")
+        if dk == "zip_comment":
+            path = filedialog.askopenfilename(
+                title="选择 ZIP 载体文件",
+                filetypes=[("ZIP 文件", "*.zip;*.docx;*.xlsx"), ("所有文件", "*.*")],
+            )
+        else:
+            path = filedialog.askopenfilename(title="选择载体文件")
+        if path:
+            self._file_carrier_var.set(path)
+            self._file_carrier_label.configure(text=f"载体: {os.path.basename(path)}")
+            self._file_carrier_label.pack(anchor="w", padx=10)
+
+    # ---- 文件加密 ----
 
     def _on_encrypt_file(self) -> None:
         path = self._file_path_var.get()
@@ -625,54 +700,84 @@ class MSecretApp:
             messagebox.showwarning("提示", "请先选择要加密的文件。")
             return
         mode = self._file_mode_var.get()
-        out_path = path + ".mse"
         max_attempts = self._file_attempts_var.get()
+        dk = self._disguise_name_to_key.get(self._file_disguise_var.get(), "none")
+        method = disguise.get_methods().get(dk, {})
+        suffix = method.get("suffix", ".mse") or ".dat"
+
+        # 载体检查
+        carrier = self._file_carrier_var.get() if method.get("needs_carrier") else None
+        if method.get("needs_carrier") and not carrier:
+            messagebox.showwarning("提示", "该伪装方式需要选择载体文件。")
+            return
+
+        out_path = path + suffix
 
         try:
+            # 加密到字节
             if mode == "password":
                 pwd = self._file_password_var.get()
                 if not pwd:
                     messagebox.showwarning("提示", "请输入密码。")
                     return
-                crypto.encrypt_file_password(path, out_path, pwd, max_attempts=max_attempts)
+                encrypted = crypto.encrypt_file_password_to_bytes(path, pwd, max_attempts)
             else:
                 if self.public_key_pem is None:
                     messagebox.showwarning("提示", "请先在「密钥管理」中生成或加载公钥。")
                     return
-                crypto.encrypt_file_rsa(path, out_path, self.public_key_pem, max_attempts=max_attempts)
+                encrypted = crypto.encrypt_file_rsa_to_bytes(path, self.public_key_pem, max_attempts)
+
+            # 伪装或直接写入
+            if dk == "none":
+                with open(out_path, "wb") as f:
+                    f.write(encrypted)
+            else:
+                if not method.get("embed"):
+                    raise ValueError(f"未知伪装方式: {dk}")
+                if carrier:
+                    out_path = carrier + suffix
+                method["embed"](encrypted, carrier, out_path)  # type: ignore[arg-type]
 
             attempts_info = f" (最多 {max_attempts} 次尝试)" if max_attempts > 0 else ""
-            self._log("[成功]", f"已加密: {os.path.basename(path)} → {os.path.basename(out_path)}{attempts_info}")
+            self._log("[成功]", f"已加密: {os.path.basename(path)} → {os.path.basename(out_path)} [{method['name']}]{attempts_info}")
             self._set_status("● 加密完成", CLR["success"])
-            self._update_file_output_hint()
-            messagebox.showinfo("完成", f"文件已加密:\n{out_path}{attempts_info}")
+            messagebox.showinfo("完成", f"文件已加密:\n{out_path}\n伪装方式: {method['name']}{attempts_info}")
         except Exception as e:
             messagebox.showerror("错误", f"加密失败:\n{e}")
             self._log("[错误]", f"加密失败: {e}")
 
+    # ---- 文件解密 ----
+
     def _on_decrypt_file(self) -> None:
         path = self._file_path_var.get()
         if not path:
-            messagebox.showwarning("提示", "请先选择要解密的文件 (.mse)。")
-            return
-        if not path.endswith(".mse"):
-            messagebox.showwarning("提示", "请选择 .mse 加密文件。")
+            messagebox.showwarning("提示", "请先选择要解密的文件。")
             return
         mode = self._file_mode_var.get()
-        out_path = path[:-4]
 
         try:
+            # 自动检测并提取加密数据
+            encrypted = disguise.auto_detect(path)
+
+            # 确定输出路径
+            base = os.path.splitext(path)[0]
+            out_path = base
+
+            # 解密
             if mode == "password":
                 pwd = self._file_password_var.get()
                 if not pwd:
                     messagebox.showwarning("提示", "请输入密码。")
                     return
-                crypto.decrypt_file_password(path, out_path, pwd)
+                plaintext = crypto.decrypt_bytes_password(encrypted, pwd)
             else:
                 if self.private_key_pem is None:
                     messagebox.showwarning("提示", "请先在「密钥管理」中生成或加载私钥。")
                     return
-                crypto.decrypt_file_rsa(path, out_path, self.private_key_pem)
+                plaintext = crypto.decrypt_bytes_rsa(encrypted, self.private_key_pem)
+
+            with open(out_path, "wb") as f:
+                f.write(plaintext)
 
             self._log("[成功]", f"已解密: {os.path.basename(path)} → {os.path.basename(out_path)}")
             self._set_status("● 解密完成", CLR["success"])
@@ -703,6 +808,9 @@ class MSecretApp:
             self._src_frame.configure(text="源文件夹")
             self._btn_browse_src_file.pack_forget()
 
+    def _on_folder_disguise_change(self, _event=None) -> None:
+        pass  # 文件夹伪装 UI 较简单，仅用于传递选项
+
     def _on_browse_src_file(self) -> None:
         path = filedialog.askopenfilename(
             title="选择加密文件",
@@ -727,6 +835,9 @@ class MSecretApp:
         mode = self._folder_mode_var.get()
         pack = self._folder_pack_var.get()
         max_attempts = self._folder_attempts_var.get()
+        dk = self._disguise_name_to_key.get(self._folder_disguise_var.get(), "none")
+        method = disguise.get_methods().get(dk, {})
+        suffix = method.get("suffix", ".mse") or ".dat"
 
         if not src or not dst:
             messagebox.showwarning("提示", "请选择源和目标。")
@@ -740,7 +851,7 @@ class MSecretApp:
 
         if pack == "single_file":
             src_name = os.path.basename(src.rstrip(os.sep))
-            out_file = os.path.join(dst, src_name + ".mse")
+            out_file = os.path.join(dst, src_name + suffix)
             if mode == "password":
                 pwd = self._folder_password_var.get()
                 if not pwd:
@@ -749,6 +860,8 @@ class MSecretApp:
                 self._run_single_file_task(
                     lambda cb: crypto.encrypt_folder_to_file_password(
                         src, out_file, pwd, cb, max_attempts=max_attempts
+                    ) if dk == "none" else self._disguise_single(
+                        src, out_file, pwd, None, mode, dk, method, max_attempts, cb
                     ), "加密打包")
             else:
                 if self.public_key_pem is None:
@@ -757,6 +870,8 @@ class MSecretApp:
                 self._run_single_file_task(
                     lambda cb: crypto.encrypt_folder_to_file_rsa(
                         src, out_file, self.public_key_pem, cb, max_attempts=max_attempts  # type: ignore[arg-type]
+                    ) if dk == "none" else self._disguise_single(
+                        src, out_file, None, self.public_key_pem, mode, dk, method, max_attempts, cb
                     ), "加密打包")
         else:
             if mode == "password":
@@ -767,6 +882,8 @@ class MSecretApp:
                 self._run_folder_task(
                     lambda cb: crypto.encrypt_folder_password(
                         src, dst, pwd, cb, max_attempts=max_attempts
+                    ) if dk == "none" else self._disguise_folder(
+                        src, dst, pwd, None, mode, dk, method, max_attempts, cb
                     ), "加密")
             else:
                 if self.public_key_pem is None:
@@ -775,7 +892,59 @@ class MSecretApp:
                 self._run_folder_task(
                     lambda cb: crypto.encrypt_folder_rsa(
                         src, dst, self.public_key_pem, cb, max_attempts=max_attempts  # type: ignore[arg-type]
+                    ) if dk == "none" else self._disguise_folder(
+                        src, dst, None, self.public_key_pem, mode, dk, method, max_attempts, cb
                     ), "加密")
+
+    def _disguise_single(self, src, out_file, pwd, pub_pem, mode, dk, method, max_attempts, cb):
+        """单文件打包 + 伪装。先打包加密到临时文件，再伪装写入目标。"""
+        import tempfile as _tmp
+        tmp_enc = _tmp.mktemp(suffix=".mse")
+        try:
+            if mode == "password":
+                crypto.encrypt_folder_to_file_password(src, tmp_enc, pwd, None, max_attempts)
+            else:
+                crypto.encrypt_folder_to_file_rsa(src, tmp_enc, pub_pem, None, max_attempts)  # type: ignore[arg-type]
+            with open(tmp_enc, "rb") as f:
+                encrypted = f.read()
+            if method.get("embed"):
+                method["embed"](encrypted, None, out_file)  # type: ignore[arg-type]
+        finally:
+            if os.path.exists(tmp_enc):
+                os.remove(tmp_enc)
+            if cb:
+                cb(2, 2)
+
+    def _disguise_folder(self, src, dst, pwd, pub_pem, mode, dk, method, max_attempts, cb):
+        """逐文件加密 + 伪装，返回结果列表。"""
+        suffix = method.get("suffix", ".mse") or ".dat"
+        files = []
+        for root, _d, filenames in os.walk(src):
+            for fname in filenames:
+                full = os.path.join(root, fname)
+                rel = os.path.relpath(full, src)
+                out = os.path.join(dst, rel + suffix)
+                files.append((full, out))
+        total = len(files)
+        results = []
+        for idx, (fp, out) in enumerate(files, 1):
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            try:
+                if mode == "password":
+                    encrypted = crypto.encrypt_file_password_to_bytes(fp, pwd, max_attempts)
+                else:
+                    encrypted = crypto.encrypt_file_rsa_to_bytes(fp, pub_pem, max_attempts)
+                if method.get("embed"):
+                    method["embed"](encrypted, None, out)  # type: ignore[arg-type]
+                else:
+                    with open(out, "wb") as wf:
+                        wf.write(encrypted)
+                results.append((fp, out))
+            except Exception as e:
+                results.append((fp, f"[加密失败] {e}"))
+            if cb:
+                cb(idx, total)
+        return results
 
     def _on_decrypt_folder(self) -> None:
         src = self._folder_src_var.get()
@@ -791,8 +960,8 @@ class MSecretApp:
             return
 
         if pack == "single_file":
-            if not src.endswith(".mse") or not os.path.isfile(src):
-                messagebox.showwarning("提示", "打包解密时，源必须是 .mse 加密文件。\n请使用「选择文件」按钮选择。")
+            if not os.path.isfile(src):
+                messagebox.showwarning("提示", "打包解密时，源必须是加密文件。")
                 return
             if mode == "password":
                 pwd = self._folder_password_var.get()

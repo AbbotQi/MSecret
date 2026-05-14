@@ -186,19 +186,9 @@ def encrypt_file_password(
     input_path: str, output_path: str, password: str, max_attempts: int = 0
 ) -> None:
     """使用密码加密单个文件。max_attempts=0 表示无限次。"""
-    salt = os.urandom(SALT_SIZE)
-    key = derive_key(password, salt)
-
-    with open(input_path, "rb") as f:
-        plaintext = f.read()
-
-    nonce, ciphertext = _encrypt_data(plaintext, key)
-
+    data = encrypt_file_password_to_bytes(input_path, password, max_attempts)
     with open(output_path, "wb") as f:
-        _write_header(f, MODE_PASSWORD, max_attempts)
-        f.write(salt)
-        f.write(nonce)
-        f.write(ciphertext)
+        f.write(data)
 
 
 def decrypt_file_password(input_path: str, output_path: str, password: str) -> None:
@@ -228,29 +218,9 @@ def encrypt_file_rsa(
     input_path: str, output_path: str, public_key_pem: bytes, max_attempts: int = 0
 ) -> None:
     """使用 RSA 公钥加密单个文件。"""
-    public_key = serialization.load_pem_public_key(public_key_pem, backend=default_backend())
-
-    aes_key = AESGCM.generate_key(bit_length=256)
-    encrypted_aes_key = public_key.encrypt(
-        aes_key,
-        padding.OAEP(
-            mgf=padding.MGF1(algorithm=hashes.SHA256()),
-            algorithm=hashes.SHA256(),
-            label=None,
-        ),
-    )
-
-    with open(input_path, "rb") as f:
-        plaintext = f.read()
-
-    nonce, ciphertext = _encrypt_data(plaintext, aes_key)
-
+    data = encrypt_file_rsa_to_bytes(input_path, public_key_pem, max_attempts)
     with open(output_path, "wb") as f:
-        _write_header(f, MODE_RSA, max_attempts)
-        f.write(struct.pack(">H", len(encrypted_aes_key)))
-        f.write(encrypted_aes_key)
-        f.write(nonce)
-        f.write(ciphertext)
+        f.write(data)
 
 
 def decrypt_file_rsa(
@@ -294,6 +264,98 @@ def decrypt_file_rsa(
 
     with open(output_path, "wb") as f:
         f.write(plaintext)
+
+
+# ---------- 字节级加解密 (供伪装等功能使用) ----------
+
+def encrypt_file_password_to_bytes(
+    input_path: str, password: str, max_attempts: int = 0
+) -> bytes:
+    """使用密码加密文件，返回加密后的完整字节（含头部）。"""
+    salt = os.urandom(SALT_SIZE)
+    key = derive_key(password, salt)
+    with open(input_path, "rb") as f:
+        plaintext = f.read()
+    nonce, ciphertext = _encrypt_data(plaintext, key)
+    buf = io.BytesIO()
+    _write_header(buf, MODE_PASSWORD, max_attempts)
+    buf.write(salt)
+    buf.write(nonce)
+    buf.write(ciphertext)
+    return buf.getvalue()
+
+
+def encrypt_file_rsa_to_bytes(
+    input_path: str, public_key_pem: bytes, max_attempts: int = 0
+) -> bytes:
+    """使用 RSA 公钥加密文件，返回加密后的完整字节（含头部）。"""
+    public_key = serialization.load_pem_public_key(public_key_pem, backend=default_backend())
+    aes_key = AESGCM.generate_key(bit_length=256)
+    encrypted_aes_key = public_key.encrypt(
+        aes_key,
+        padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()),
+            algorithm=hashes.SHA256(), label=None,
+        ),
+    )
+    with open(input_path, "rb") as f:
+        plaintext = f.read()
+    nonce, ciphertext = _encrypt_data(plaintext, aes_key)
+    buf = io.BytesIO()
+    _write_header(buf, MODE_RSA, max_attempts)
+    buf.write(struct.pack(">H", len(encrypted_aes_key)))
+    buf.write(encrypted_aes_key)
+    buf.write(nonce)
+    buf.write(ciphertext)
+    return buf.getvalue()
+
+
+def decrypt_bytes_password(data: bytes, password: str) -> bytes:
+    """从加密字节流中使用密码解密，返回明文。"""
+    buf = io.BytesIO(data)
+    header = _read_header(buf)
+    ciphertext = buf.read()
+    if header["mode"] != MODE_PASSWORD:
+        raise MSecretError("数据不是密码模式加密的")
+    if header["version"] >= 2 and header["max_attempts"] > 0 and header["remaining"] == 0:
+        raise AttemptsExhaustedError("解密尝试次数已耗尽。")
+    key = derive_key(password, header["salt"])
+    try:
+        return _decrypt_data(ciphertext, key, header["nonce"])
+    except Exception as e:
+        # 字节级解密无法更新文件中的 remaining，直接抛异常
+        raise MSecretError(f"解密失败: {e}") from e
+
+
+def decrypt_bytes_rsa(data: bytes, private_key_pem: bytes,
+                      key_password: str | None = None) -> bytes:
+    """从加密字节流中使用 RSA 私钥解密，返回明文。"""
+    buf = io.BytesIO(data)
+    header = _read_header(buf)
+    ciphertext = buf.read()
+    if header["mode"] != MODE_RSA:
+        raise MSecretError("数据不是 RSA 模式加密的")
+    if header["version"] >= 2 and header["max_attempts"] > 0 and header["remaining"] == 0:
+        raise AttemptsExhaustedError("解密尝试次数已耗尽。")
+    private_key = serialization.load_pem_private_key(
+        private_key_pem,
+        password=key_password.encode("utf-8") if key_password else None,
+        backend=default_backend(),
+    )
+    try:
+        aes_key = private_key.decrypt(
+            header["enc_aes_key"],
+            padding.OAEP(
+                mgf=padding.MGF1(algorithm=hashes.SHA256()),
+                algorithm=hashes.SHA256(), label=None,
+            ),
+        )
+    except Exception as e:
+        raise MSecretError(f"RSA 解密失败: {e}") from e
+    try:
+        return _decrypt_data(ciphertext, aes_key, header["nonce"])
+    except Exception as e:
+        raise MSecretError(f"解密失败: {e}") from e
 
 
 # ---------- 文件夹加解密 ----------
