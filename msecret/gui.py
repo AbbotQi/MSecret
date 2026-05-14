@@ -1,6 +1,7 @@
 """MSecret GUI — 基于 PySide6 Qt 的加解密图形界面。"""
 
 import os
+import shutil
 import tempfile
 import time
 
@@ -149,6 +150,10 @@ class MSecretWindow(QMainWindow):
         self.private_key_pem: bytes | None = None
         self.public_key_pem: bytes | None = None
         self._dk_map = {m["name"]: k for k, m in disguise.get_methods().items()}
+        self._preview_dir = os.path.join(tempfile.gettempdir(), "msecret_preview")
+
+        # 退出时清理临时预览文件
+        QApplication.instance().aboutToQuit.connect(self._cleanup_preview)
 
         self._setup_theme()
         self._build_ui()
@@ -465,6 +470,8 @@ class MSecretWindow(QMainWindow):
         br = QHBoxLayout(); br.addStretch()
         br.addWidget(QPushButton("  加密文件夹  ", objectName="encryptBtn",
             clicked=self._on_encrypt_folder))
+        br.addWidget(QPushButton("  预 览  ", toolTip="解密到临时文件夹并用资源管理器打开",
+            clicked=self._on_preview_folder))
         br.addWidget(QPushButton("  解密文件夹  ", objectName="decryptBtn",
             clicked=self._on_decrypt_folder))
         layout.addLayout(br)
@@ -692,8 +699,37 @@ class MSecretWindow(QMainWindow):
             QMessageBox.critical(self, "错误", f"解密失败:\n{e}")
             self._log(f"[错误] 解密失败: {e}")
 
+    def _cleanup_preview(self):
+        """退出时安全擦除临时预览目录。"""
+        if os.path.isdir(self._preview_dir):
+            for fn in os.listdir(self._preview_dir):
+                fp = os.path.join(self._preview_dir, fn)
+                try:
+                    # 随机覆写后删除
+                    sz = os.path.getsize(fp)
+                    for _ in range(2):
+                        with open(fp, "wb") as f: f.write(os.urandom(sz))
+                    os.remove(fp)
+                except OSError:
+                    pass
+            try: shutil.rmtree(self._preview_dir, ignore_errors=True)
+            except OSError: pass
+
+    def _preview_open(self, data: bytes, name: str) -> None:
+        """解密数据写入临时文件并用系统默认程序打开。"""
+        os.makedirs(self._preview_dir, exist_ok=True)
+        # 去掉加密后缀
+        base = name
+        for sfx in [".mse", ".txt", ".png", ".zip", ".jpg"]:
+            if base.endswith(sfx):
+                base = base[:-len(sfx)]
+                break
+        tmp_path = os.path.join(self._preview_dir, base)
+        with open(tmp_path, "wb") as f: f.write(data)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(tmp_path))
+
     def _on_preview_file(self):
-        """解密预览 — 写入临时文件，用系统默认程序打开。"""
+        """文件预览 — 解密后用系统默认程序打开。"""
         p = self._f_path.text()
         if not p: return QMessageBox.warning(self, "提示", "请先选择文件。")
         pwd_mode = self._f_mode_pwd.isChecked()
@@ -709,26 +745,56 @@ class MSecretWindow(QMainWindow):
                     return QMessageBox.warning(self, "提示", "请先在「密钥管理」中生成或加载私钥。")
                 pt = crypto.decrypt_bytes_rsa(enc, self.private_key_pem)
 
-            # 写入临时文件，用原始文件名（去掉 .mse 或伪装后缀）
-            base = os.path.basename(p)
-            if base.endswith(".mse"):
-                base = base[:-4]
-            # 去掉伪装可能添加的额外后缀
-            for sfx in [".txt", ".png", ".zip", ".jpg"]:
-                if base.endswith(sfx) and not p.endswith(sfx):
-                    base = base[:-len(sfx)]
-            tmp_dir = os.path.join(tempfile.gettempdir(), "msecret_preview")
-            os.makedirs(tmp_dir, exist_ok=True)
-            tmp_path = os.path.join(tmp_dir, base)
-            with open(tmp_path, "wb") as f: f.write(pt)
-
-            self._log(f"[成功] 预览: {os.path.basename(p)} → 临时文件已打开")
+            self._preview_open(pt, os.path.basename(p))
+            self._log(f"[成功] 预览: {os.path.basename(p)}")
             self._status("● 预览就绪", "#a6e3a1")
-            QDesktopServices.openUrl(QUrl.fromLocalFile(tmp_path))
         except crypto.AttemptsExhaustedError:
             self._log(f"[错误] 文件自毁: {p}")
             self._status("● 文件已销毁", "#f38ba8")
             QMessageBox.critical(self, "文件已销毁", f"解密尝试次数已耗尽!\n\n{p}")
+        except Exception as e:
+            self._log(f"[错误] 预览失败: {e}")
+            self._status("● 密钥不匹配", "#f38ba8")
+            QMessageBox.warning(self, "密钥不匹配", f"解密失败，密钥不匹配。\n\n{e}")
+
+    def _on_preview_folder(self):
+        """文件夹预览 — 解密到临时目录并用资源管理器打开。"""
+        src = self._d_src.text()
+        if not src: return QMessageBox.warning(self, "提示", "请选择源。")
+        pwd_mode = self._d_mode_pwd.isChecked()
+        single = self._d_pack_single.isChecked()
+
+        try:
+            if single:
+                if not os.path.isfile(src):
+                    return QMessageBox.warning(self, "提示", "打包模式下请选择加密文件。")
+                enc = disguise.auto_detect(src)
+                if pwd_mode:
+                    pw = self._d_pwd.text()
+                    if not pw: return QMessageBox.warning(self, "提示", "请输入密码。")
+                    pt = crypto.decrypt_bytes_password(enc, pw)
+                else:
+                    if not self.private_key_pem:
+                        return QMessageBox.warning(self, "提示", "请先生成或加载私钥。")
+                    pt = crypto.decrypt_bytes_rsa(enc, self.private_key_pem)
+
+                # 解 tar 到临时目录
+                base = os.path.splitext(os.path.basename(src))[0]
+                extract_dir = os.path.join(self._preview_dir, base)
+                os.makedirs(extract_dir, exist_ok=True)
+                import io as _io, tarfile as _tarfile
+                with _tarfile.open(fileobj=_io.BytesIO(pt), mode="r") as tar:
+                    tar.extractall(path=extract_dir)
+                QDesktopServices.openUrl(QUrl.fromLocalFile(extract_dir))
+                self._log(f"[成功] 预览文件夹: {os.path.basename(src)} → {len(os.listdir(extract_dir))} 个文件")
+            else:
+                # 逐文件模式: 预览源文件夹中第一个文件
+                return QMessageBox.information(
+                    self, "提示", "逐文件模式下请切换到「文件加解密」标签页预览单个文件。")
+        except crypto.AttemptsExhaustedError:
+            self._log(f"[错误] 文件自毁: {src}")
+            self._status("● 文件已销毁", "#f38ba8")
+            QMessageBox.critical(self, "文件已销毁", f"解密尝试次数已耗尽!\n\n{src}")
         except Exception as e:
             self._log(f"[错误] 预览失败: {e}")
             self._status("● 密钥不匹配", "#f38ba8")
