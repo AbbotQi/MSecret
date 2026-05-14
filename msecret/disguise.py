@@ -23,6 +23,13 @@ except ImportError:
     Image = None  # type: ignore[assignment]
     _HAS_PILLOW = False
 
+
+def _get_pixels(img) -> list:
+    """兼容 Pillow 新旧 API 获取像素列表。"""
+    if hasattr(img, "get_flattened_data"):
+        return list(img.get_flattened_data())
+    return list(img.getdata())  # type: ignore[attr-defined]
+
 # ---------- 载体注入 ----------
 
 MARKER_CARRIER = b"MSCR_EMBED"
@@ -111,7 +118,7 @@ def _lsb_embed(encrypted_data: bytes, carrier_image_path: str, output_path: str)
         raise ImportError("LSB 隐写需要安装 Pillow: pip install Pillow")
 
     img = Image.open(carrier_image_path).convert("RGB")
-    pixels = list(img.getdata())
+    pixels = _get_pixels(img)
 
     capacity = len(pixels) * 3  # RGB 三通道
     needed = len(encrypted_data) * 8 + 64  # 64 位存储数据长度
@@ -150,7 +157,7 @@ def _lsb_extract(disguised_path: str) -> bytes:
         raise ImportError("LSB 隐写需要安装 Pillow: pip install Pillow")
 
     img = Image.open(disguised_path).convert("RGB")
-    pixels = list(img.getdata())
+    pixels = _get_pixels(img)
 
     bits: list[int] = []
     for r, g, b in pixels:
