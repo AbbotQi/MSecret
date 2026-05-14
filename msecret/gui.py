@@ -647,11 +647,11 @@ class MSecretWindow(QMainWindow):
             if pwd_mode:
                 pw = self._f_pwd.text()
                 if not pw: return QMessageBox.warning(self, "提示", "请输入密码。")
-                enc = crypto.encrypt_file_password_to_bytes(p, pw, max_att)
+                enc = crypto.encrypt_file_password_to_bytes(p, pw, max_att, compress=True)
             else:
                 if not self.public_key_pem:
                     return QMessageBox.warning(self, "提示", "请先在「密钥管理」中生成或加载公钥。")
-                enc = crypto.encrypt_file_rsa_to_bytes(p, self.public_key_pem, max_att)
+                enc = crypto.encrypt_file_rsa_to_bytes(p, self.public_key_pem, max_att, compress=True)
             if dk == "none":
                 with open(out, "wb") as f: f.write(enc)
             else:
@@ -751,9 +751,9 @@ class MSecretWindow(QMainWindow):
         tmp = tempfile.mktemp(suffix=".mse")
         try:
             if pwd_mode:
-                crypto.encrypt_folder_to_file_password(src, tmp, self._d_pwd.text(), None, max_att)
+                crypto.encrypt_folder_to_file_password(src, tmp, self._d_pwd.text(), None, max_att, compress=True)
             else:
-                crypto.encrypt_folder_to_file_rsa(src, tmp, self.public_key_pem, None, max_att)  # type: ignore[arg-type]
+                crypto.encrypt_folder_to_file_rsa(src, tmp, self.public_key_pem, None, max_att, compress=True)  # type: ignore[arg-type]
             with open(tmp, "rb") as f: enc = f.read()
             if dk != "none" and m.get("embed"):
                 m["embed"](enc, None, out)  # type: ignore[arg-type]
@@ -774,8 +774,8 @@ class MSecretWindow(QMainWindow):
         for i, (fp, out) in enumerate(flist, 1):
             os.makedirs(os.path.dirname(out), exist_ok=True)
             try:
-                enc = crypto.encrypt_file_password_to_bytes(fp, pwd, max_att) if pwd \
-                      else crypto.encrypt_file_rsa_to_bytes(fp, pub_pem, max_att)
+                enc = crypto.encrypt_file_password_to_bytes(fp, pwd, max_att, compress=True) if pwd \
+                      else crypto.encrypt_file_rsa_to_bytes(fp, pub_pem, max_att, compress=True)
                 if dk != "none" and m.get("embed"):
                     m["embed"](enc, None, out)  # type: ignore[arg-type]
                 else:
