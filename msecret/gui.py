@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QSettings
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QPalette, QPixmap, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStatusBar,
@@ -350,12 +350,18 @@ class MSecretWindow(QMainWindow):
 
         banner = QFrame(objectName="banner"); banner.setFixedHeight(36)
         bl = QHBoxLayout(banner); bl.setContentsMargins(12, 0, 12, 0)
+        # 模式互斥组
+        _mode_grp = QButtonGroup(self)
         self._d_mode_pwd = QRadioButton("密码模式"); self._d_mode_pwd.setChecked(True)
         self._d_mode_rsa = QRadioButton("RSA 密钥模式")
+        _mode_grp.addButton(self._d_mode_pwd); _mode_grp.addButton(self._d_mode_rsa)
         self._d_mode_pwd.toggled.connect(self._on_folder_mode_toggle)
         bl.addWidget(self._d_mode_pwd); bl.addWidget(self._d_mode_rsa); bl.addWidget(_vsep())
+        # 打包互斥组 (独立)
+        _pack_grp = QButtonGroup(self)
         self._d_pack_per = QRadioButton("逐文件"); self._d_pack_per.setChecked(True)
         self._d_pack_single = QRadioButton("打包为单文件")
+        _pack_grp.addButton(self._d_pack_per); _pack_grp.addButton(self._d_pack_single)
         self._d_pack_single.toggled.connect(self._on_pack_toggle)
         bl.addWidget(self._d_pack_per); bl.addWidget(self._d_pack_single); bl.addStretch()
         layout.addWidget(banner)
