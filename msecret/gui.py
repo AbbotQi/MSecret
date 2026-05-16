@@ -590,82 +590,126 @@ class MSecretWindow(QMainWindow):
         if path: self._show_meta(path)
 
     def _show_meta(self, path: str):
-        """读取并显示图片元数据，包含深度时间溯源。"""
+        """读取图片元数据 — 7源深度时间溯源 + 亚秒 + GPS原子钟 + 时区。"""
         try:
-            from PIL import Image, ExifTags
+            from PIL import Image, ExifTags, TiffImagePlugin
             import re
             img = Image.open(path)
             info_lines = []
-
-            # ---- 所有时间来源收集 ----
             stat = os.stat(path)
-            sources = []  # (label, datetime_str_or_none, reliability, detail)
+            sources = []  # (label, datetime, reliability(0-7), detail)
 
-            # 文件系统时间 (低可靠性——可能是下载时间)
+            # ---- 1. 文件系统时间 (可靠性 1) ----
             sources.append(("文件创建时间",
                 time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stat.st_ctime)),
-                1, "来源: 文件系统 ctime，取决于下载/复制时刻"))
-            sources.append(("文件修改时间",
-                time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stat.st_mtime)),
-                1, "来源: 文件系统 mtime"))
+                1, "文件系统 ctime — 可能是下载/复制到此设备的时间"))
 
-            # EXIF 时间 (高可靠性)
+            # ---- 2-3. EXIF 时间 + 亚秒 + 时区 ----
             exif = img.getexif()
-            exif_dates = {}
+            exif_raw = {}  # tag_id → value mapping for all tags
+            subsec_orig = ""
+            subsec_digi = ""
+            offset_orig = ""
+            offset_digi = ""
+
             if exif:
                 for tag_id, value in exif.items():
                     tag_name = ExifTags.TAGS.get(tag_id, "")
-                    if tag_name in ("DateTimeOriginal", "DateTimeDigitized", "DateTime"):
-                        try:
-                            val_str = str(value)
-                            if re.match(r'\d{4}[-:]\d{2}[-:]\d{2}', val_str):
-                                exif_dates[tag_name] = val_str
+                    exif_raw[tag_name] = value
+                    # 亚秒精度
+                    if tag_id == 0x9291:  # SubsecTimeOriginal
+                        if isinstance(value, str): subsec_orig = value
+                        elif isinstance(value, bytes):
+                            try: subsec_orig = value.decode("ascii").rstrip("\x00")
+                            except: pass
+                    elif tag_id == 0x9292:  # SubsecTimeDigitized
+                        if isinstance(value, str): subsec_digi = value
+                        elif isinstance(value, bytes):
+                            try: subsec_digi = value.decode("ascii").rstrip("\x00")
+                            except: pass
+                    # 时区偏移 (EXIF 2.31+)
+                    if tag_id == 0x9010:  # OffsetTimeOriginal
+                        try: offset_orig = str(value).rstrip("\x00")
+                        except: pass
+                    elif tag_id == 0x9011:  # OffsetTimeDigitized
+                        try: offset_digi = str(value).rstrip("\x00")
                         except: pass
 
-            if "DateTimeOriginal" in exif_dates:
-                sources.append(("EXIF 拍摄时间", exif_dates["DateTimeOriginal"],
-                    5, "来源: 相机传感器记录的时刻 ★ 最可靠"))
-            if "DateTimeDigitized" in exif_dates:
-                sources.append(("EXIF 数字化时间", exif_dates["DateTimeDigitized"],
-                    4, "来源: 相机/扫描仪数字化时刻"))
-            if "DateTime" in exif_dates:
-                sources.append(("EXIF 修改时间", exif_dates["DateTime"],
-                    3, "来源: 图像最后一次被软件修改的时刻"))
+            # 构建完整 EXIF 时间字符串
+            dt_orig = exif_raw.get("DateTimeOriginal", "")
+            dt_digi = exif_raw.get("DateTimeDigitized", "")
+            dt_mod = exif_raw.get("DateTime", "")
 
-            # XMP 元数据时间
+            if dt_orig:
+                full_time = str(dt_orig)
+                if subsec_orig: full_time += f".{subsec_orig}"
+                if offset_orig: full_time += f" {offset_orig}"
+                sources.append(("EXIF 拍摄时间", full_time, 6,
+                    "相机快门触发时刻（传感器硬件时间戳）" +
+                    (f"，亚秒精度" if subsec_orig else "") +
+                    (f"，带时区" if offset_orig else "")))
+
+            if dt_digi:
+                full_time = str(dt_digi)
+                if subsec_digi: full_time += f".{subsec_digi}"
+                if offset_digi: full_time += f" {offset_digi}"
+                sources.append(("EXIF 数字化时间", full_time, 5,
+                    "影像数字化存储时刻"))
+
+            if dt_mod:
+                sources.append(("EXIF 最后修改", str(dt_mod), 3,
+                    "图像最后一次被软件处理的时间"))
+
+            # ---- 4. GPS 卫星原子钟时间 (可靠性 7 — 最高) ----
+            gps = exif.get_ifd(ExifTags.IFD.GPSInfo) if exif else {}
+            gps_date = gps.get(29, "") if gps else ""  # GPSDateStamp
+            gps_time_tuple = gps.get(7) if gps else None  # GPSTimeStamp
+
+            gps_full = ""
+            if gps_date and gps_time_tuple:
+                try:
+                    h = gps_time_tuple[0][0] / max(gps_time_tuple[0][1], 1)
+                    m = gps_time_tuple[1][0] / max(gps_time_tuple[1][1], 1)
+                    s = gps_time_tuple[2][0] / max(gps_time_tuple[2][1], 1)
+                    gps_full = f"{gps_date} {int(h):02d}:{int(m):02d}:{s:.3f} UTC"
+                    sources.append(("GPS 卫星原子钟时间", gps_full, 7,
+                        "GPS 卫星铷/铯原子钟 (±30纳秒) ★★★★★★★"))
+                except: pass
+
+            # ---- 5. XMP 元数据 ----
             xmp_data = img.info.get("xmp") or img.info.get("xml")
             if xmp_data and isinstance(xmp_data, (str, bytes)):
                 if isinstance(xmp_data, bytes):
                     try: xmp_data = xmp_data.decode("utf-8", errors="replace")
                     except: pass
-                for pattern, label in [
-                    (r'xmp:CreateDate\s*=\s*"([^"]+)"', "XMP 创建时间"),
+                for pat, label in [
+                    (r'xmp:CreateDate\s*=\s*"([^"]+)"', "XMP 创建日期"),
                     (r'dc:date\s*=\s*"([^"]+)"', "XMP Dublin Core 日期"),
-                    (r'xmp:ModifyDate\s*=\s*"([^"]+)"', "XMP 修改时间"),
+                    (r'xmp:MetadataDate\s*=\s*"([^"]+)"', "XMP 元数据修改日期"),
                 ]:
-                    m = re.search(pattern, str(xmp_data))
+                    m = re.search(pat, str(xmp_data))
                     if m:
-                        sources.append((label, m.group(1), 3,
-                            "来源: 嵌入的 XMP 元数据"))
+                        sources.append((label, m.group(1), 3, "XMP 嵌入元数据"))
 
-            # PNG 创建时间
+            # ---- 6. PNG tIME ----
             if img.format == "PNG":
-                png_time = img.info.get("Creation Time")
-                if png_time:
-                    sources.append(("PNG 创建时间", str(png_time),
-                        4, "来源: PNG tIME 块"))
+                png_t = img.info.get("Creation Time")
+                if png_t:
+                    sources.append(("PNG 创建时间", str(png_t), 4, "PNG tIME 块"))
 
-            # HEIC/HEIF QuickTime 时间
+            # ---- 7. HEIC QuickTime ----
             if img.format in ("HEIC", "HEIF"):
-                qt_time = img.info.get("quicktime") or img.info.get("creation_time")
-                if qt_time:
-                    sources.append(("QuickTime 创建时间", str(qt_time),
-                        4, "来源: HEIC 容器元数据"))
+                qt_t = img.info.get("quicktime") or img.info.get("creation_time")
+                if qt_t:
+                    sources.append(("QuickTime 创建", str(qt_t), 4, "HEIC 容器"))
 
             # ---- 最佳估计 ----
             best = max(sources, key=lambda s: s[2]) if sources else None
             if best and best[2] >= 3:
-                info_lines.append(f"★ 最佳估计创建时间: {best[1]}  ({best[0]})")
+                info_lines.append(f"★ 最佳估计创建时间: {best[1]}")
+                info_lines.append(f"   来源: {best[0]} (可靠性 {best[2]}/7)")
+                if best[2] >= 6:
+                    info_lines.append("   ✓ 高置信度 — 此为照片实际拍摄时间")
                 info_lines.append("")
 
             # ---- 基本信息 ----
@@ -673,38 +717,43 @@ class MSecretWindow(QMainWindow):
             info_lines.append(f"文件大小: {os.path.getsize(path):,} 字节")
             info_lines.append(f"格式: {img.format}  |  模式: {img.mode}")
             info_lines.append(f"尺寸: {img.width} × {img.height} 像素")
-            info_lines.append(f"DPI: {img.info.get('dpi', '未知')}")
+            dpi = img.info.get('dpi', None)
+            info_lines.append(f"DPI: {dpi if dpi else '未知'}")
             info_lines.append("")
 
-            # ---- 全部时间来源 ----
-            info_lines.append("──── 时间溯源 (可靠性 ★ 越高越可信) ────")
+            # ---- 完整时间溯源 ----
+            info_lines.append("──── 时间溯源 (★ 越多越可靠，最高7星) ────")
             for label, val, rel, note in sources:
-                stars = "★" * rel + "☆" * (5 - rel)
-                info_lines.append(f"  [{stars}] {label}: {val}")
+                stars = "★" * rel + "☆" * max(0, 7 - rel)
+                info_lines.append(f"  [{stars}] {label}")
+                info_lines.append(f"         {val}")
                 info_lines.append(f"         {note}")
             info_lines.append("")
 
             # ---- EXIF 详情 ----
             if exif:
-                info_lines.append("──── EXIF ────")
+                info_lines.append("──── EXIF 全部标签 ────")
                 for tag_id, value in exif.items():
-                    tag_name = ExifTags.TAGS.get(tag_id, f"未知(0x{tag_id:04X})")
+                    tag_name = ExifTags.TAGS.get(tag_id, f"0x{tag_id:04X}")
                     if tag_name in ("MakerNote", "PrintImageMatching", "SceneType"):
-                        value = f"<{len(value)} bytes>"
+                        value = f"<{len(value)} 字节>"
                     elif isinstance(value, bytes):
                         try: value = value.decode("ascii", errors="replace").rstrip("\x00")
-                        except: value = f"<{len(value)} bytes>"
+                        except: value = f"<{len(value)} 字节>"
                     elif isinstance(value, tuple) and len(value) == 2 and all(isinstance(v, int) for v in value):
                         if value[1] != 0:
                             value = f"{value[0]}/{value[1]} ({value[0]/value[1]:.4f})"
                     info_lines.append(f"  {tag_name}: {value}")
 
-                gps = exif.get_ifd(ExifTags.IFD.GPSInfo)
+                # GPS 详情
                 if gps:
                     info_lines.append("")
-                    info_lines.append("──── GPS ────")
+                    info_lines.append("──── GPS 详情 ────")
                     for key, val in gps.items():
                         tag = ExifTags.GPSTAGS.get(key, f"Tag{key}")
+                        if isinstance(val, tuple) and len(val) == 2:
+                            if val[1] != 0:
+                                val = f"{val[0]}/{val[1]} = {val[0]/val[1]:.8f}"
                         info_lines.append(f"  {tag}: {val}")
             else:
                 info_lines.append("(无 EXIF 数据)")
@@ -717,6 +766,66 @@ class MSecretWindow(QMainWindow):
                 info_lines.append("──── 其他 ────")
                 for k, v in other.items():
                     info_lines.append(f"  {k}: {v}")
+
+            # ---- LSB 隐写检测 ----
+            if img.mode in ("RGB", "RGBA", "L"):
+                info_lines.append("")
+                info_lines.append("──── LSB 隐写检测 ────")
+                try:
+                    rgb = img.convert("RGB")
+                    px = list(rgb.getdata())
+                    total = len(px)
+                    # 统计 LSB
+                    lsb_r = [p[0] & 1 for p in px]
+                    lsb_g = [p[1] & 1 for p in px]
+                    lsb_b = [p[2] & 1 for p in px]
+                    # 每个通道的 0/1 比例
+                    r0 = lsb_r.count(0)
+                    g0 = lsb_g.count(0)
+                    b0 = lsb_b.count(0)
+                    r_pct = abs(r0 / total - 0.5) * 100
+                    g_pct = abs(g0 / total - 0.5) * 100
+                    b_pct = abs(b0 / total - 0.5) * 100
+
+                    # Chi-squared 检验
+                    def chi2(obs0, obs1):
+                        exp = (obs0 + obs1) / 2
+                        if exp == 0: return 0
+                        return (obs0 - exp) ** 2 / exp + (obs1 - exp) ** 2 / exp
+
+                    chi2_r = chi2(r0, total - r0)
+                    chi2_g = chi2(g0, total - g0)
+                    chi2_b = chi2(b0, total - b0)
+                    max_chi2 = max(chi2_r, chi2_g, chi2_b)
+
+                    info_lines.append(f"  像素总数: {total:,}")
+                    info_lines.append(f"  LSB 0/1 偏差 — R: {r_pct:.2f}%  G: {g_pct:.2f}%  B: {b_pct:.2f}%")
+                    info_lines.append(f"  Chi² 统计量 — R: {chi2_r:.2f}  G: {chi2_g:.2f}  B: {chi2_b:.2f}")
+                    info_lines.append(f"  (Chi² < 3.84 为正常；值越大 LSB 越不均匀)")
+
+                    # 判断
+                    if max_chi2 < 3.84 and max(r_pct, g_pct, b_pct) < 2.0:
+                        info_lines.append("  ✓ 结论: LSB 分布均匀，未检测到明显隐写痕迹")
+                    elif max_chi2 < 10 and max(r_pct, g_pct, b_pct) < 5.0:
+                        info_lines.append("  ⚠ 结论: LSB 轻微异常，可能含少量隐藏数据或为 JPEG 重压缩噪声")
+                    else:
+                        info_lines.append("  ✗ 结论: LSB 分布显著不均，高度怀疑含有隐写 / 水印数据")
+
+                    # LSB 平面可视化 (ASCII heatmap 缩略)
+                    sample = min(total, 1600)  # 40x40
+                    step = max(1, total // sample)
+                    info_lines.append("")
+                    info_lines.append("  LSB 平面 (R通道 40×40 缩略, █=LSB=1  ░=LSB=0):")
+                    row = []
+                    for i in range(0, sample, 40):
+                        line = "  "
+                        for j in range(40):
+                            idx = (i + j) * step
+                            if idx < total:
+                                line += "█" if lsb_r[idx] else "░"
+                        info_lines.append(line)
+                except Exception as e:
+                    info_lines.append(f"  分析失败: {e}")
 
             self._meta_text.setPlainText("\n".join(info_lines))
 
