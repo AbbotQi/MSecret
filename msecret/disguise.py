@@ -269,9 +269,13 @@ def auto_detect(disguised_path: str) -> bytes:
     if header[:4] == b"MSCR" and header[4:6] != b"_E":
         return _read_raw_file(disguised_path)
 
-    # 2. 载体注入 — 全文件扫描
-    if MARKER_CARRIER in _read_full(disguised_path, 4096):
-        return _carrier_extract(disguised_path)
+    # 2. 载体注入
+    try:
+        result = _carrier_extract(disguised_path)
+        if result[:4] == b"MSCR":
+            return result
+    except Exception:
+        pass
 
     # 3. ZIP comment
     try:

@@ -374,6 +374,8 @@ def encrypt_file_rsa_to_bytes(
     max_attempts: int = 0, compress: bool = False,
 ) -> bytes:
     """RSA 公钥加密，返回完整 V3 字节流。"""
+    if not public_key_pem:
+        raise MSecretError("请先生成或加载 RSA 公钥")
     file_size = os.path.getsize(input_path)
     if file_size > ENCRYPT_MAX:
         raise MSecretError(
@@ -493,7 +495,7 @@ def decrypt_folder_password(
     for idx, (src, dst) in enumerate(files, 1):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         try:
-            decrypt_file_password(src, dst, password)
+            _decrypt_any_file_password(src, dst, password)
             results.append((src, dst))
         except Exception as e:
             results.append((src, f"[解密失败] {e}"))
@@ -511,7 +513,7 @@ def decrypt_folder_rsa(
     for idx, (src, dst) in enumerate(files, 1):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         try:
-            decrypt_file_rsa(src, dst, private_key_pem, key_password)
+            _decrypt_any_file_rsa(src, dst, private_key_pem, key_password)
             results.append((src, dst))
         except Exception as e:
             results.append((src, f"[解密失败] {e}"))
@@ -534,7 +536,24 @@ def _tar_folder(folder_path: str) -> bytes:
 def _untar_to_folder(data: bytes, output_dir: str) -> None:
     os.makedirs(output_dir, exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(data), mode="r") as tar:
-        tar.extractall(path=output_dir)
+        _safe_extract_tar(tar, output_dir)
+
+
+def _safe_extract_tar(tar: tarfile.TarFile, output_dir: str) -> None:
+    base = os.path.abspath(output_dir)
+    for member in tar.getmembers():
+        target = os.path.abspath(os.path.join(base, member.name))
+        try:
+            is_inside = os.path.commonpath([base, target]) == base
+        except ValueError:
+            is_inside = False
+        if not is_inside:
+            raise MSecretError(f"压缩包包含不安全路径: {member.name}")
+        if member.issym() or member.islnk():
+            raise MSecretError(f"压缩包包含不支持的链接: {member.name}")
+        if not (member.isfile() or member.isdir()):
+            raise MSecretError(f"压缩包包含不支持的条目: {member.name}")
+    tar.extractall(path=base)
 
 
 def encrypt_folder_to_file_password(
@@ -604,6 +623,8 @@ def encrypt_folder_to_file_rsa(
     input_dir: str, output_file: str, public_key_pem: bytes,
     progress_callback=None, max_attempts: int = 0, compress: bool = False,
 ) -> None:
+    if not public_key_pem:
+        raise MSecretError("请先生成或加载 RSA 公钥")
     if progress_callback: progress_callback(0, 2)
     tar_data = _tar_folder(input_dir)
     if progress_callback: progress_callback(1, 2)
@@ -763,14 +784,48 @@ def _collect_files(input_dir: str, output_dir: str) -> list[tuple[str, str]]:
 
 def _collect_encrypted_files(input_dir: str, output_dir: str) -> list[tuple[str, str]]:
     pairs = []
+    suffixes = (".mse", ".txt", ".zip", ".png", ".dat")
     for root, _d, filenames in os.walk(input_dir):
         for fn in filenames:
-            if fn.endswith(".mse"):
+            suffix = next((s for s in suffixes if fn.endswith(s)), None)
+            if suffix:
                 src = os.path.join(root, fn)
                 rel = os.path.relpath(src, input_dir)
-                dst = os.path.join(output_dir, rel[:-4])
+                dst = os.path.join(output_dir, rel[:-len(suffix)])
                 pairs.append((src, dst))
     return pairs
+
+
+def _decrypt_any_file_password(input_path: str, output_path: str, password: str) -> None:
+    if _is_raw_msecret_file(input_path):
+        decrypt_file_password(input_path, output_path, password)
+        return
+    from msecret import disguise
+    data = disguise.auto_detect(input_path)
+    plaintext = decrypt_bytes_password(data, password)
+    _write_file(output_path, plaintext)
+
+
+def _decrypt_any_file_rsa(
+    input_path: str, output_path: str, private_key_pem: bytes,
+    key_password: str | None = None,
+) -> None:
+    if _is_raw_msecret_file(input_path):
+        decrypt_file_rsa(input_path, output_path, private_key_pem, key_password)
+        return
+    from msecret import disguise
+    data = disguise.auto_detect(input_path)
+    plaintext = decrypt_bytes_rsa(data, private_key_pem, key_password)
+    _write_file(output_path, plaintext)
+
+
+def _is_raw_msecret_file(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            header = f.read(6)
+        return header[:4] == MAGIC and header[4:6] != b"_E"
+    except OSError:
+        return False
 
 
 # ---------- 文件夹 — 并行 ----------
@@ -858,7 +913,7 @@ def decrypt_folder_password_parallel(
     def _task(src, dst):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         try:
-            decrypt_file_password(src, dst, password)
+            _decrypt_any_file_password(src, dst, password)
             return (src, dst)
         except Exception as e:
             return (src, f"[解密失败] {e}")
@@ -889,7 +944,7 @@ def decrypt_folder_rsa_parallel(
     def _task(src, dst):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         try:
-            decrypt_file_rsa(src, dst, private_key_pem, key_password)
+            _decrypt_any_file_rsa(src, dst, private_key_pem, key_password)
             return (src, dst)
         except Exception as e:
             return (src, f"[解密失败] {e}")

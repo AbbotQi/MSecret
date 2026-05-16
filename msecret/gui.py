@@ -98,9 +98,11 @@ class MSecretWindow(QMainWindow):
         self.setAcceptDrops(True)  # 拖拽支持
 
         self.private_key_pem: bytes | None = None
+        self.private_key_password: str | None = None
         self.public_key_pem: bytes | None = None
         self._dk_map = {m["name"]: k for k, m in disguise.get_methods().items()}
         self._preview_dir = os.path.join(tempfile.gettempdir(), "msecret_preview")
+        self._pending_folder_shred: str | None = None
         self._settings = QSettings("MSecret", "MSecret")
 
         QApplication.instance().aboutToQuit.connect(self._cleanup_preview)
@@ -469,16 +471,8 @@ class MSecretWindow(QMainWindow):
         sl.addWidget(self._txt_pw_bar)
         self._txt_pw_lbl = _hint(""); sl.addWidget(self._txt_pw_lbl)
         sl.addWidget(QLabel("强度"))
-        self._txt_pwd.textChanged.connect(lambda: (
-            self._up_pw_txt(), self._txt_pwd2.setVisible(False), self._txt_pwd2.setText("")
-        ))
+        self._txt_pwd.textChanged.connect(self._up_pw_txt)
         layout.addWidget(sg)
-
-        # 确认密码
-        cr = QHBoxLayout(); cr.addWidget(QLabel("确认密码:"))
-        self._txt_pwd2 = QLineEdit(); self._txt_pwd2.setEchoMode(QLineEdit.EchoMode.Password)
-        self._txt_pwd2.setPlaceholderText("加密时需确认"); self._txt_pwd2.setVisible(False)
-        cr.addWidget(self._txt_pwd2, 1); layout.addLayout(cr)
 
         # 按钮
         br = QHBoxLayout(); br.addStretch()
@@ -521,8 +515,6 @@ class MSecretWindow(QMainWindow):
 
         try:
             if encrypt:
-                if self._txt_pwd.text() != self._txt_pwd2.text():
-                    return QMessageBox.warning(self, "提示", "两次密码不一致。")
                 # 加密文本 → Base64 输出
                 import base64
                 # 先写入临时文件再加密
@@ -1011,6 +1003,44 @@ class MSecretWindow(QMainWindow):
             subprocess.Popen(["open", "-R", tmp_path] if is_mac
                              else ["xdg-open", os.path.dirname(tmp_path)])
 
+    def _decrypt_folder_single_payload(self, src, dst, pwd_mode, pwd, priv_pem, cb):
+        enc = disguise.auto_detect(src)
+        if pwd_mode:
+            plaintext = crypto.decrypt_bytes_password(enc, pwd)
+        else:
+            plaintext = crypto.decrypt_bytes_rsa(enc, priv_pem, self.private_key_password)
+        if cb: cb(1, 2)
+        crypto._untar_to_folder(plaintext, dst)  # type: ignore[attr-defined]
+        if cb: cb(2, 2)
+
+    def _decrypt_disguised_file_to_path(self, src, dst, pwd_mode, password, private_key_pem):
+        enc = disguise.auto_detect(src)
+        if pwd_mode:
+            plaintext = crypto.decrypt_bytes_password(enc, password)
+        else:
+            plaintext = crypto.decrypt_bytes_rsa(enc, private_key_pem, self.private_key_password)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, "wb") as f:
+            f.write(plaintext)
+
+    def _decrypt_file_to_path(self, src, dst, pwd_mode, password, private_key_pem):
+        os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+        if self._is_raw_msecret_file(src):
+            if pwd_mode:
+                crypto.decrypt_file_password(src, dst, password)
+            else:
+                crypto.decrypt_file_rsa(src, dst, private_key_pem, self.private_key_password)
+        else:
+            self._decrypt_disguised_file_to_path(src, dst, pwd_mode, password, private_key_pem)
+
+    def _is_raw_msecret_file(self, path: str) -> bool:
+        try:
+            with open(path, "rb") as f:
+                header = f.read(6)
+            return header[:4] == b"MSCR" and header[4:6] != b"_E"
+        except OSError:
+            return False
+
     # ================================================================
     # 密钥事件
     # ================================================================
@@ -1037,6 +1067,7 @@ class MSecretWindow(QMainWindow):
 
     def _on_keys_done(self, priv_pem, pub_pem):
         self.private_key_pem = priv_pem; self.public_key_pem = pub_pem
+        self.private_key_password = None
         fp = hex(key_manager.load_public_key(pub_pem).public_numbers().n)[2:41]
         self._key_info.setText(f"RSA-4096 已生成\n指纹: {fp}...")
         self._update_key_status(); self._log("[成功] RSA-4096 密钥对已生成。")
@@ -1070,11 +1101,16 @@ class MSecretWindow(QMainWindow):
         if not path: return
         try:
             with open(path, "rb") as f: pem = f.read()
-            try: key_manager.load_private_key(pem); self.private_key_pem = pem
+            try:
+                key_manager.load_private_key(pem)
+                self.private_key_pem = pem
+                self.private_key_password = None
             except Exception:
                 pwd, ok = QInputDialog.getText(self, "输入密码", "私钥受密码保护:", QLineEdit.EchoMode.Password)
                 if not ok or not pwd: return
-                key_manager.load_private_key(pem, pwd); self.private_key_pem = pem
+                key_manager.load_private_key(pem, pwd)
+                self.private_key_pem = pem
+                self.private_key_password = pwd
             self._update_key_status(); self._log(f"[成功] 私钥已加载: {os.path.basename(path)}")
         except Exception as e: QMessageBox.critical(self, "错误", f"加载失败:\n{e}")
 
@@ -1157,15 +1193,14 @@ class MSecretWindow(QMainWindow):
         if not p: return QMessageBox.warning(self, "提示", "请先选择文件。")
         pwd_mode = self._f_mode_pwd.isChecked()
         try:
-            enc = disguise.auto_detect(p); out = os.path.splitext(p)[0]
+            out = os.path.splitext(p)[0]
             if pwd_mode:
                 pw = self._f_pwd.text()
                 if not pw: return QMessageBox.warning(self, "提示", "请输入密码。")
-                pt = crypto.decrypt_bytes_password(enc, pw)
+                self._decrypt_file_to_path(p, out, True, pw, None)
             else:
                 if not self.private_key_pem: return QMessageBox.warning(self, "提示", "请先生成或加载私钥。")
-                pt = crypto.decrypt_bytes_rsa(enc, self.private_key_pem)
-            with open(out, "wb") as f: f.write(pt)
+                self._decrypt_file_to_path(p, out, False, None, self.private_key_pem)
             self._log(f"[成功] 解密: {os.path.basename(p)} → {os.path.basename(out)}")
             self._status("● 解密完成", "#a6e3a1")
             QMessageBox.information(self, "完成", f"已解密:\n{out}")
@@ -1187,7 +1222,7 @@ class MSecretWindow(QMainWindow):
                 pt = crypto.decrypt_bytes_password(enc, pw)
             else:
                 if not self.private_key_pem: return QMessageBox.warning(self, "提示", "请先生成或加载私钥。")
-                pt = crypto.decrypt_bytes_rsa(enc, self.private_key_pem)
+                pt = crypto.decrypt_bytes_rsa(enc, self.private_key_pem, self.private_key_password)
             self._preview_open(pt, os.path.basename(p))
             self._log(f"[成功] 预览: {os.path.basename(p)}"); self._status("● 预览就绪", "#a6e3a1")
         except crypto.AttemptsExhaustedError:
@@ -1235,6 +1270,11 @@ class MSecretWindow(QMainWindow):
         if not src or not dst: return QMessageBox.warning(self, "提示", "请选择源和目标。")
         if src == dst: return QMessageBox.warning(self, "提示", "输出文件夹不能与源相同。")
         if not os.path.isdir(src): return QMessageBox.warning(self, "提示", "源必须是文件夹。")
+        src_abs = os.path.abspath(src)
+        dst_abs = os.path.abspath(dst)
+        if os.path.commonpath([src_abs, dst_abs]) == src_abs:
+            return QMessageBox.warning(self, "提示", "输出目录不能位于源文件夹内部。")
+        self._pending_folder_shred = None
         pwd_mode = self._d_mode_pwd.isChecked(); single = self._d_pack_single.isChecked()
         max_att = self._d_att.value()
         dk = self._dk_map.get(self._d_dis.currentText(), "none")
@@ -1248,8 +1288,12 @@ class MSecretWindow(QMainWindow):
             ok, pw = self._check_pwds(self._d_pwd.text(), self._d_pwd2.text())
             if not ok: return
 
+        self._pending_folder_shred = src if self._d_shred.isChecked() else None
+
         if single:
             if pwd_mode and pw is None: return  # type: ignore[arg-type]
+            if not pwd_mode and not self.public_key_pem:
+                return QMessageBox.warning(self, "提示", "请先生成或加载公钥。")
             out = os.path.join(dst, os.path.basename(src.rstrip(os.sep)) + sfx)
             # 在主线程捕获密码，避免WorkerThread访问Qt控件
             _pwd = self._d_pwd.text() if pwd_mode else ""
@@ -1294,6 +1338,8 @@ class MSecretWindow(QMainWindow):
                 fp = os.path.join(root, fn)
                 flist.append((fp, os.path.join(dst, os.path.relpath(fp, src) + sfx)))
         total = len(flist)
+        if total == 0:
+            return []
         w = min(os.cpu_count() or 4, total, 8) if total > 1 else 1
         results = [None] * total; lock = threading.Lock(); done = 0
 
@@ -1339,16 +1385,40 @@ class MSecretWindow(QMainWindow):
             if pwd_mode:
                 pw = self._d_pwd.text()
                 if not pw: return QMessageBox.warning(self, "提示", "请输入密码。")
-                self._run_task(lambda cb: crypto.decrypt_folder_password_parallel(src, dst, pw, cb), "解密")
+                self._run_task(lambda cb: self._dec_multi(src, dst, True, pw, None, cb), "解密")
             else:
                 if not self.private_key_pem: return QMessageBox.warning(self, "提示", "请先生成或加载私钥。")
-                self._run_task(lambda cb: crypto.decrypt_folder_rsa_parallel(
-                    src, dst, self.private_key_pem, None, cb  # type: ignore[arg-type]
-                ), "解密")
+                self._run_task(lambda cb: self._dec_multi(src, dst, False, None, self.private_key_pem, cb), "解密")  # type: ignore[arg-type]
 
     def _dec_single(self, src, dst, pwd_mode, pwd, priv_pem, cb):
-        if pwd_mode: crypto.decrypt_folder_from_file_password(src, dst, pwd, cb)
-        else: crypto.decrypt_folder_from_file_rsa(src, dst, priv_pem, None, cb)  # type: ignore[arg-type]
+        self._decrypt_folder_single_payload(src, dst, pwd_mode, pwd, priv_pem, cb)
+
+    def _dec_multi(self, src, dst, pwd_mode, pwd, priv_pem, cb):
+        files = crypto._collect_encrypted_files(src, dst)  # type: ignore[attr-defined]
+        total = len(files)
+        if total == 0:
+            return []
+        w = min(os.cpu_count() or 4, total, 8) if total > 1 else 1
+        results = []
+        lock = threading.Lock()
+        done = 0
+
+        def _task(fp, out):
+            try:
+                self._decrypt_file_to_path(fp, out, pwd_mode, pwd, priv_pem)
+                return (fp, out)
+            except Exception as e:
+                return (fp, f"[解密失败] {e}")
+
+        with ThreadPoolExecutor(max_workers=w) as ex:
+            futs = {ex.submit(_task, fp, out): (fp, out) for fp, out in files}
+            for _f in as_completed(futs):
+                r = _f.result()
+                with lock:
+                    results.append(r)
+                    done += 1
+                if cb: cb(done, total)
+        return results
 
     def _on_preview_folder(self):
         src = self._d_src.text()
@@ -1359,12 +1429,11 @@ class MSecretWindow(QMainWindow):
                 if not os.path.isfile(src): return QMessageBox.warning(self, "提示", "打包模式下请选择加密文件。")
                 enc = disguise.auto_detect(src)
                 pt = crypto.decrypt_bytes_password(enc, self._d_pwd.text()) if pwd_mode \
-                     else crypto.decrypt_bytes_rsa(enc, self.private_key_pem)  # type: ignore[arg-type]
-                import io as _io, tarfile as _tf
+                     else crypto.decrypt_bytes_rsa(enc, self.private_key_pem, self.private_key_password)  # type: ignore[arg-type]
                 base = os.path.splitext(os.path.basename(src))[0]
                 ed = os.path.join(self._preview_dir, base)
                 os.makedirs(ed, exist_ok=True)
-                with _tf.open(fileobj=_io.BytesIO(pt), mode="r") as tar: tar.extractall(path=ed)
+                crypto._untar_to_folder(pt, ed)  # type: ignore[attr-defined]
                 if os.name == "nt":
                     subprocess.Popen(["explorer", ed], shell=True)
                 else:
@@ -1390,17 +1459,26 @@ class MSecretWindow(QMainWindow):
         self._worker.error_occurred.connect(lambda e: (
             self._log(f"[错误] {action}失败: {e}"), QMessageBox.critical(self, "错误", e),
             self._status(f"● {action}失败", "#f38ba8"),
-            self._d_prog.setVisible(False), self._d_prog_lbl.setText("")))
+            self._d_prog.setVisible(False), self._d_prog_lbl.setText(""),
+            setattr(self, "_pending_folder_shred", None)))
         self._worker.start()
 
     def _on_task_done(self, results, action: str):
         self._d_prog.setVisible(False); self._d_prog.setValue(0); self._d_prog_lbl.setText("")
         if isinstance(results, list):
-            ok = sum(1 for _, d in results if not str(d).startswith("[解密失败]"))
+            ok = sum(1 for _, d in results if not str(d).startswith("["))
+            if self._pending_folder_shred and ok == len(results):
+                shutil.rmtree(self._pending_folder_shred, ignore_errors=True)
+                self._log(f"源文件夹已删除: {self._pending_folder_shred}")
+                self._pending_folder_shred = None
             self._log(f"[成功] {action}完成: {ok} 成功, {len(results)-ok} 失败")
             self._status(f"● {action}完成", "#a6e3a1")
             QMessageBox.information(self, "完成", f"{action}完成:\n{ok} 成功, {len(results)-ok} 失败")
         else:
+            if self._pending_folder_shred:
+                shutil.rmtree(self._pending_folder_shred, ignore_errors=True)
+                self._log(f"源文件夹已删除: {self._pending_folder_shred}")
+                self._pending_folder_shred = None
             self._log(f"[成功] {action}完成。"); self._status(f"● {action}完成", "#a6e3a1")
             QMessageBox.information(self, "完成", f"{action}完成。")
 
