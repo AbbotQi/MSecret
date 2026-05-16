@@ -1139,7 +1139,7 @@ class MSecretWindow(QMainWindow):
         out = (carrier + sfx) if carrier else p + sfx
         try:
             if pwd_mode:
-                enc = crypto.encrypt_file_password_to_bytes(p, pw, max_att, compress=True)  # type: ignore[arg-type]
+                enc = crypto.encrypt_file_password_to_bytes(p, pw, max_att, compress=True)
             else:
                 if not self.public_key_pem: return QMessageBox.warning(self, "提示", "请先生成或加载公钥。")
                 enc = crypto.encrypt_file_rsa_to_bytes(p, self.public_key_pem, max_att, compress=True)
@@ -1251,13 +1251,13 @@ class MSecretWindow(QMainWindow):
         if single:
             if pwd_mode and pw is None: return  # type: ignore[arg-type]
             out = os.path.join(dst, os.path.basename(src.rstrip(os.sep)) + sfx)
-            self._run_task(lambda cb: self._enc_single(src, out, pwd_mode, max_att, dk, m, carrier, cb), "加密打包")
+            self._run_task(lambda cb, ma=max_att: self._enc_single(src, out, pwd_mode, ma, dk, m, carrier, cb), "加密打包")
         else:
             if pwd_mode:
-                self._run_task(lambda cb: self._enc_multi(src, dst, pw, None, max_att, dk, m, carrier, cb), "加密")  # type: ignore[arg-type]
+                self._run_task(lambda cb, ma=max_att: self._enc_multi(src, dst, pw, None, ma, dk, m, carrier, cb), "加密")  # type: ignore[arg-type]
             else:
                 if not self.public_key_pem: return QMessageBox.warning(self, "提示", "请先生成或加载公钥。")
-                self._run_task(lambda cb: self._enc_multi(src, dst, None, self.public_key_pem, max_att, dk, m, carrier, cb), "加密")
+                self._run_task(lambda cb, ma=max_att: self._enc_multi(src, dst, None, self.public_key_pem, ma, dk, m, carrier, cb), "加密")
 
     def _enc_single(self, src, out, pwd_mode, max_att, dk, m, carrier, cb):
         tmp = tempfile.mktemp(suffix=".mse")
