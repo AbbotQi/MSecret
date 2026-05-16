@@ -619,13 +619,13 @@ def encrypt_folder_to_file_rsa(
             algorithm=hashes.SHA256(), label=None))
         nonce, ciphertext = _encrypt_data(tar_data, aes_key)
         with open(output_file, "wb") as f:
-            _write_header(f, MODE_RSA, max_att, KDF_PBKDF2, flags)
+            _write_header(f, MODE_RSA, max_attempts, KDF_PBKDF2, flags)
             f.write(struct.pack(">H", len(enc_aes)))
             f.write(enc_aes)
             f.write(nonce)
             f.write(ciphertext)
     else:
-        _encrypt_chunked_rsa(tar_data, output_file, public_key_pem, max_att, flags)
+        _encrypt_chunked_rsa(tar_data, output_file, public_key_pem, max_attempts, flags)
 
     if progress_callback: progress_callback(2, 2)
 
