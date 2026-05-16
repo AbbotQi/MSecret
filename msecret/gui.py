@@ -409,6 +409,18 @@ class MSecretWindow(QMainWindow):
         pc.addLayout(r2)
         layout.addWidget(self._d_pwd_card)
 
+        # 载体文件 (伪装需要时显示)
+        self._d_carrier_card = QWidget()
+        cr = QHBoxLayout(self._d_carrier_card); cr.setContentsMargins(0, 0, 0, 0)
+        self._d_carrier = QLineEdit(); self._d_carrier.setPlaceholderText("载体文件路径 (伪装需要)...")
+        cr.addWidget(self._d_carrier, 1)
+        cr.addWidget(QPushButton("浏览", clicked=self._on_browse_folder_carrier))
+        self._d_carrier_card.setVisible(False)
+        layout.addWidget(self._d_carrier_card)
+
+        # 侦听伪装切换
+        self._d_dis.currentTextChanged.connect(self._on_folder_dis_change)
+
         br = QHBoxLayout(); br.addStretch()
         br.addWidget(QPushButton("  加密文件夹  ", objectName="encryptBtn", clicked=self._on_encrypt_folder))
         br.addWidget(QPushButton("  预 览  ", clicked=self._on_preview_folder))
@@ -1199,6 +1211,17 @@ class MSecretWindow(QMainWindow):
         p = QFileDialog.getExistingDirectory(self, "选择输出文件夹")
         if p: self._d_dst.setText(p)
 
+    def _on_folder_dis_change(self, name: str):
+        dk = self._dk_map.get(name, "none")
+        m = disguise.get_methods().get(dk, {})
+        self._d_carrier_card.setVisible(m.get("needs_carrier", False))
+
+    def _on_browse_folder_carrier(self):
+        dk = self._dk_map.get(self._d_dis.currentText(), "none")
+        flt = "ZIP (*.zip *.docx *.xlsx);;All (*.*)" if dk == "zip_comment" else "All (*.*)"
+        path, _ = QFileDialog.getOpenFileName(self, "选择载体", "", flt)
+        if path: self._d_carrier.setText(path)
+
     def _on_encrypt_folder(self):
         src = self._d_src.text(); dst = self._d_dst.text()
         if not src or not dst: return QMessageBox.warning(self, "提示", "请选择源和目标。")
@@ -1208,6 +1231,10 @@ class MSecretWindow(QMainWindow):
         max_att = self._d_att.value()
         dk = self._dk_map.get(self._d_dis.currentText(), "none")
         m = disguise.get_methods().get(dk, {}); sfx = m.get("suffix", ".mse") or ".dat"
+        carrier = self._d_carrier.text() if m.get("needs_carrier") else None
+
+        if m.get("needs_carrier") and not carrier:
+            return QMessageBox.warning(self, "提示", f"伪装方式「{m['name']}」需要选择载体文件。")
 
         if pwd_mode:
             ok, pw = self._check_pwds(self._d_pwd.text(), self._d_pwd2.text())
@@ -1216,15 +1243,15 @@ class MSecretWindow(QMainWindow):
         if single:
             if pwd_mode and pw is None: return  # type: ignore[arg-type]
             out = os.path.join(dst, os.path.basename(src.rstrip(os.sep)) + sfx)
-            self._run_task(lambda cb: self._enc_single(src, out, pwd_mode, max_att, dk, m, cb), "加密打包")
+            self._run_task(lambda cb: self._enc_single(src, out, pwd_mode, max_att, dk, m, carrier, cb), "加密打包")
         else:
             if pwd_mode:
-                self._run_task(lambda cb: self._enc_multi(src, dst, pw, None, max_att, dk, m, cb), "加密")  # type: ignore[arg-type]
+                self._run_task(lambda cb: self._enc_multi(src, dst, pw, None, max_att, dk, m, carrier, cb), "加密")  # type: ignore[arg-type]
             else:
                 if not self.public_key_pem: return QMessageBox.warning(self, "提示", "请先生成或加载公钥。")
-                self._run_task(lambda cb: self._enc_multi(src, dst, None, self.public_key_pem, max_att, dk, m, cb), "加密")
+                self._run_task(lambda cb: self._enc_multi(src, dst, None, self.public_key_pem, max_att, dk, m, carrier, cb), "加密")
 
-    def _enc_single(self, src, out, pwd_mode, max_att, dk, m, cb):
+    def _enc_single(self, src, out, pwd_mode, max_att, dk, m, carrier, cb):
         tmp = tempfile.mktemp(suffix=".mse")
         try:
             if pwd_mode:
@@ -1232,13 +1259,13 @@ class MSecretWindow(QMainWindow):
             else:
                 crypto.encrypt_folder_to_file_rsa(src, tmp, self.public_key_pem, None, max_att, compress=True)  # type: ignore[arg-type]
             with open(tmp, "rb") as f: enc = f.read()
-            if dk != "none" and m.get("embed"): m["embed"](enc, None, out)  # type: ignore[arg-type]
+            if dk != "none" and m.get("embed"): m["embed"](enc, carrier, out)  # type: ignore[arg-type]
             else: open(out, "wb").write(enc)
         finally:
             if os.path.exists(tmp): os.remove(tmp)
         if cb: cb(2, 2)
 
-    def _enc_multi(self, src, dst, pwd, pub_pem, max_att, dk, m, cb):
+    def _enc_multi(self, src, dst, pwd, pub_pem, max_att, dk, m, carrier, cb):
         sfx = m.get("suffix", ".mse") or ".dat"
         flist = []
         for root, _, files in os.walk(src):
@@ -1254,7 +1281,7 @@ class MSecretWindow(QMainWindow):
             try:
                 enc = crypto.encrypt_file_password_to_bytes(fp, pwd, max_att, compress=True) if pwd \
                       else crypto.encrypt_file_rsa_to_bytes(fp, pub_pem, max_att, compress=True)
-                if dk != "none" and m.get("embed"): m["embed"](enc, None, out)  # type: ignore[arg-type]
+                if dk != "none" and m.get("embed"): m["embed"](enc, carrier, out)  # type: ignore[arg-type]
                 else: open(out, "wb").write(enc)
                 return (idx, (fp, out))
             except Exception as e: return (idx, (fp, f"[加密失败] {e}"))
