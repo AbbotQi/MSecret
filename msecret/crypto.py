@@ -53,6 +53,8 @@ ARGON2_PAR = 4
 
 CHUNK = 64 * 1024 * 1024  # 64 MiB I/O 缓冲
 COMPRESS_LEVEL = 6
+COMPRESS_MAX = 500 * 1024 * 1024  # 500 MiB — 超过则跳过压缩
+ENCRYPT_MAX = 1900 * 1024 * 1024  # ~1.9 GiB — AES-GCM 上限约 2 GiB
 
 _MAGIC_LEN = 4
 _VERSION_LEN = 1
@@ -332,9 +334,15 @@ def encrypt_file_password_to_bytes(
     max_attempts: int = 0, compress: bool = False,
 ) -> bytes:
     """密码加密，返回完整 V3 字节流。"""
+    file_size = os.path.getsize(input_path)
+    if file_size > ENCRYPT_MAX:
+        raise MSecretError(
+            f"文件过大 ({file_size / 1024**3:.1f} GiB)，超出 AES-GCM 上限 (~2 GiB)。\n"
+            f"请先将大文件拆分为小于 2 GiB 的片段后再加密。"
+        )
     plaintext = _read_file(input_path)
     flags = 0
-    if compress:
+    if compress and file_size <= COMPRESS_MAX:
         plaintext = _compress(plaintext)
         flags |= FLAG_COMPRESSED
 
@@ -356,9 +364,15 @@ def encrypt_file_rsa_to_bytes(
     max_attempts: int = 0, compress: bool = False,
 ) -> bytes:
     """RSA 公钥加密，返回完整 V3 字节流。"""
+    file_size = os.path.getsize(input_path)
+    if file_size > ENCRYPT_MAX:
+        raise MSecretError(
+            f"文件过大 ({file_size / 1024**3:.1f} GiB)，超出 AES-GCM 上限 (~2 GiB)。\n"
+            f"请先将大文件拆分为小于 2 GiB 的片段后再加密。"
+        )
     plaintext = _read_file(input_path)
     flags = 0
-    if compress:
+    if compress and file_size <= COMPRESS_MAX:
         plaintext = _compress(plaintext)
         flags |= FLAG_COMPRESSED
 
@@ -521,8 +535,14 @@ def encrypt_folder_to_file_password(
     tar_data = _tar_folder(input_dir)
     if progress_callback: progress_callback(1, 2)
 
+    if len(tar_data) > ENCRYPT_MAX:
+        raise MSecretError(
+            f"打包后数据过大 ({len(tar_data) / 1024**3:.1f} GiB)，超出 AES-GCM 上限。\n"
+            f"请使用「逐文件」模式代替「打包为单文件」。"
+        )
+
     flags = 0
-    if compress:
+    if compress and len(tar_data) <= COMPRESS_MAX:
         tar_data = _compress(tar_data)
         flags |= FLAG_COMPRESSED
 
@@ -548,8 +568,14 @@ def encrypt_folder_to_file_rsa(
     tar_data = _tar_folder(input_dir)
     if progress_callback: progress_callback(1, 2)
 
+    if len(tar_data) > ENCRYPT_MAX:
+        raise MSecretError(
+            f"打包后数据过大 ({len(tar_data) / 1024**3:.1f} GiB)，超出 AES-GCM 上限。\n"
+            f"请使用「逐文件」模式代替「打包为单文件」。"
+        )
+
     flags = 0
-    if compress:
+    if compress and len(tar_data) <= COMPRESS_MAX:
         tar_data = _compress(tar_data)
         flags |= FLAG_COMPRESSED
 
