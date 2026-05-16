@@ -40,6 +40,9 @@ KDF_PBKDF2 = 0
 KDF_ARGON2ID = 1
 
 FLAG_COMPRESSED = 0x01
+FLAG_CHUNKED = 0x02
+
+CHUNK_SIZE = 1024 * 1024 * 1024  # 1 GiB per AES-GCM chunk
 
 AES_KEY_SIZE = 32
 NONCE_SIZE = 12
@@ -178,7 +181,12 @@ def _read_header(f) -> dict:
         max_attempts = struct.unpack("B", f.read(_MAX_ATTEMPTS_LEN))[0]
         remaining = struct.unpack("B", f.read(_REMAINING_LEN))[0]
 
-    if mode == MODE_PASSWORD:
+    if flags & FLAG_CHUNKED:
+        # 分块模式: salt/nonce 在每块中单独存储
+        return {"version": version, "mode": mode, "kdf": kdf, "flags": flags,
+                "max_attempts": max_attempts, "remaining": remaining,
+                "salt": b"", "nonce": b""}
+    elif mode == MODE_PASSWORD:
         salt_len = SALT_SIZE if version >= 3 else SALT_SIZE_LEGACY
         salt = f.read(salt_len)
         nonce = f.read(NONCE_SIZE)
@@ -535,29 +543,59 @@ def encrypt_folder_to_file_password(
     tar_data = _tar_folder(input_dir)
     if progress_callback: progress_callback(1, 2)
 
-    if len(tar_data) > ENCRYPT_MAX:
-        raise MSecretError(
-            f"打包后数据过大 ({len(tar_data) / 1024**3:.1f} GiB)，超出 AES-GCM 上限。\n"
-            f"请使用「逐文件」模式代替「打包为单文件」。"
-        )
-
     flags = 0
     if compress and len(tar_data) <= COMPRESS_MAX:
         tar_data = _compress(tar_data)
         flags |= FLAG_COMPRESSED
 
-    salt = os.urandom(SALT_SIZE)
-    kdf = _default_kdf()
-    key = derive_key(password, salt, kdf)
-    nonce, ciphertext = _encrypt_data(tar_data, key)
-
-    with open(output_file, "wb") as f:
-        _write_header(f, MODE_PASSWORD, max_attempts, kdf, flags)
-        f.write(salt)
-        f.write(nonce)
-        f.write(ciphertext)
+    if len(tar_data) <= ENCRYPT_MAX:
+        salt = os.urandom(SALT_SIZE)
+        kdf = _default_kdf()
+        key = derive_key(password, salt, kdf)
+        nonce, ciphertext = _encrypt_data(tar_data, key)
+        with open(output_file, "wb") as f:
+            _write_header(f, MODE_PASSWORD, max_attempts, kdf, flags)
+            f.write(salt)
+            f.write(nonce)
+            f.write(ciphertext)
+    else:
+        _encrypt_chunked_password(tar_data, output_file, password, max_attempts, flags)
 
     if progress_callback: progress_callback(2, 2)
+
+
+def _encrypt_chunked_password(data, out, pw, max_att, flags):
+    flags |= FLAG_CHUNKED
+    kdf = _default_kdf()
+    salt = os.urandom(SALT_SIZE)
+    key = derive_key(pw, salt, kdf)
+    n = (len(data) + CHUNK_SIZE - 1) // CHUNK_SIZE
+    with open(out, "wb") as f:
+        _write_header(f, MODE_PASSWORD, max_att, kdf, flags)
+        f.write(struct.pack(">Q", len(data)))
+        f.write(struct.pack(">I", n))
+        f.write(salt)
+        for ci in range(n):
+            chunk = data[ci * CHUNK_SIZE:(ci + 1) * CHUNK_SIZE]
+            nc = os.urandom(NONCE_SIZE)
+            ct = AESGCM(key).encrypt(nc, chunk, None)
+            f.write(struct.pack(">I", len(ct)))
+            f.write(nc)
+            f.write(ct)
+
+
+def _decrypt_chunked_password(f, header, pw):
+    total = struct.unpack(">Q", f.read(8))[0]
+    n = struct.unpack(">I", f.read(4))[0]
+    salt = f.read(SALT_SIZE)
+    key = derive_key(pw, salt, header.get("kdf", KDF_PBKDF2))
+    result = bytearray()
+    for _ in range(n):
+        cl = struct.unpack(">I", f.read(4))[0]
+        nc = f.read(NONCE_SIZE)
+        ct = f.read(cl)
+        result.extend(AESGCM(key).decrypt(nc, ct, None))
+    return bytes(result[:total])
 
 
 def encrypt_folder_to_file_rsa(
@@ -568,32 +606,68 @@ def encrypt_folder_to_file_rsa(
     tar_data = _tar_folder(input_dir)
     if progress_callback: progress_callback(1, 2)
 
-    if len(tar_data) > ENCRYPT_MAX:
-        raise MSecretError(
-            f"打包后数据过大 ({len(tar_data) / 1024**3:.1f} GiB)，超出 AES-GCM 上限。\n"
-            f"请使用「逐文件」模式代替「打包为单文件」。"
-        )
-
     flags = 0
     if compress and len(tar_data) <= COMPRESS_MAX:
         tar_data = _compress(tar_data)
         flags |= FLAG_COMPRESSED
 
-    pub = serialization.load_pem_public_key(public_key_pem, backend=default_backend())
+    if len(tar_data) <= ENCRYPT_MAX:
+        pub = serialization.load_pem_public_key(public_key_pem, backend=default_backend())
+        aes_key = AESGCM.generate_key(bit_length=256)
+        enc_aes = pub.encrypt(aes_key, padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()),
+            algorithm=hashes.SHA256(), label=None))
+        nonce, ciphertext = _encrypt_data(tar_data, aes_key)
+        with open(output_file, "wb") as f:
+            _write_header(f, MODE_RSA, max_att, KDF_PBKDF2, flags)
+            f.write(struct.pack(">H", len(enc_aes)))
+            f.write(enc_aes)
+            f.write(nonce)
+            f.write(ciphertext)
+    else:
+        _encrypt_chunked_rsa(tar_data, output_file, public_key_pem, max_att, flags)
+
+    if progress_callback: progress_callback(2, 2)
+
+
+def _encrypt_chunked_rsa(data, out, pub_pem, max_att, flags):
+    flags |= FLAG_CHUNKED
+    pub = serialization.load_pem_public_key(pub_pem, backend=default_backend())
     aes_key = AESGCM.generate_key(bit_length=256)
     enc_aes = pub.encrypt(aes_key, padding.OAEP(
         mgf=padding.MGF1(algorithm=hashes.SHA256()),
         algorithm=hashes.SHA256(), label=None))
-    nonce, ciphertext = _encrypt_data(tar_data, aes_key)
-
-    with open(output_file, "wb") as f:
-        _write_header(f, MODE_RSA, max_attempts, KDF_PBKDF2, flags)
+    n = (len(data) + CHUNK_SIZE - 1) // CHUNK_SIZE
+    with open(out, "wb") as f:
+        _write_header(f, MODE_RSA, max_att, KDF_PBKDF2, flags)
         f.write(struct.pack(">H", len(enc_aes)))
         f.write(enc_aes)
-        f.write(nonce)
-        f.write(ciphertext)
+        f.write(struct.pack(">Q", len(data)))
+        f.write(struct.pack(">I", n))
+        for ci in range(n):
+            chunk = data[ci * CHUNK_SIZE:(ci + 1) * CHUNK_SIZE]
+            nc = os.urandom(NONCE_SIZE)
+            ct = AESGCM(aes_key).encrypt(nc, chunk, None)
+            f.write(struct.pack(">I", len(ct)))
+            f.write(nc)
+            f.write(ct)
 
-    if progress_callback: progress_callback(2, 2)
+
+def _decrypt_chunked_rsa(f, header, private_key):
+    enc_kl = struct.unpack(">H", f.read(2))[0]
+    enc_aes = f.read(enc_kl)
+    aes_key = private_key.decrypt(enc_aes, padding.OAEP(
+        mgf=padding.MGF1(algorithm=hashes.SHA256()),
+        algorithm=hashes.SHA256(), label=None))
+    total = struct.unpack(">Q", f.read(8))[0]
+    n = struct.unpack(">I", f.read(4))[0]
+    result = bytearray()
+    for _ in range(n):
+        cl = struct.unpack(">I", f.read(4))[0]
+        nc = f.read(NONCE_SIZE)
+        ct = f.read(cl)
+        result.extend(AESGCM(aes_key).decrypt(nc, ct, None))
+    return bytes(result[:total])
 
 
 def decrypt_folder_from_file_password(
@@ -602,18 +676,22 @@ def decrypt_folder_from_file_password(
     if progress_callback: progress_callback(0, 2)
     with open(input_file, "rb") as f:
         header = _read_header(f)
-        ciphertext = f.read()
-
-    if header["mode"] != MODE_PASSWORD:
-        raise MSecretError("该文件不是密码模式加密的")
-    if header["version"] >= 2 and header["max_attempts"] > 0 and header["remaining"] == 0:
-        raise AttemptsExhaustedError("该文件已被销毁。")
-
-    key = derive_key(password, header["salt"], header.get("kdf", KDF_PBKDF2))
-    try:
-        plaintext = _decrypt_data(ciphertext, key, header["nonce"])
-    except Exception as e:
-        _decrement_remaining(input_file, header, e)
+        if header.get("flags", 0) & FLAG_CHUNKED:
+            try:
+                plaintext = _decrypt_chunked_password(f, header, password)
+            except Exception as e:
+                _decrement_remaining(input_file, header, e)
+        else:
+            ciphertext = f.read()
+            if header["mode"] != MODE_PASSWORD:
+                raise MSecretError("该文件不是密码模式加密的")
+            if header["version"] >= 2 and header["max_attempts"] > 0 and header["remaining"] == 0:
+                raise AttemptsExhaustedError("该文件已被销毁。")
+            key = derive_key(password, header["salt"], header.get("kdf", KDF_PBKDF2))
+            try:
+                plaintext = _decrypt_data(ciphertext, key, header["nonce"])
+            except Exception as e:
+                _decrement_remaining(input_file, header, e)
 
     if header.get("flags", 0) & FLAG_COMPRESSED:
         try: plaintext = _decompress(plaintext)
@@ -636,25 +714,28 @@ def decrypt_folder_from_file_rsa(
     )
     with open(input_file, "rb") as f:
         header = _read_header(f)
-        ciphertext = f.read()
-
-    if header["mode"] != MODE_RSA:
-        raise MSecretError("该文件不是 RSA 模式加密的")
-    if header["version"] >= 2 and header["max_attempts"] > 0 and header["remaining"] == 0:
-        raise AttemptsExhaustedError("该文件已被销毁。")
-
-    try:
-        aes_key = private_key.decrypt(
-            header["enc_aes_key"],
-            padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),
-                         algorithm=hashes.SHA256(), label=None))
-    except Exception as e:
-        _decrement_remaining(input_file, header, e)
-
-    try:
-        plaintext = _decrypt_data(ciphertext, aes_key, header["nonce"])
-    except Exception as e:
-        _decrement_remaining(input_file, header, e)
+        if header.get("flags", 0) & FLAG_CHUNKED:
+            try:
+                plaintext = _decrypt_chunked_rsa(f, header, private_key)
+            except Exception as e:
+                _decrement_remaining(input_file, header, e)
+        else:
+            ciphertext = f.read()
+            if header["mode"] != MODE_RSA:
+                raise MSecretError("该文件不是 RSA 模式加密的")
+            if header["version"] >= 2 and header["max_attempts"] > 0 and header["remaining"] == 0:
+                raise AttemptsExhaustedError("该文件已被销毁。")
+            try:
+                aes_key = private_key.decrypt(
+                    header["enc_aes_key"],
+                    padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),
+                                 algorithm=hashes.SHA256(), label=None))
+            except Exception as e:
+                _decrement_remaining(input_file, header, e)
+            try:
+                plaintext = _decrypt_data(ciphertext, aes_key, header["nonce"])
+            except Exception as e:
+                _decrement_remaining(input_file, header, e)
 
     if header.get("flags", 0) & FLAG_COMPRESSED:
         try: plaintext = _decompress(plaintext)
