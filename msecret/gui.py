@@ -4,12 +4,12 @@ import os, shutil, subprocess, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QSettings
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QPalette, QShortcut, QKeySequence
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QPalette, QPixmap, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QRadioButton, QSizePolicy, QSpinBox, QStatusBar,
+    QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStatusBar,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -165,9 +165,14 @@ class MSecretWindow(QMainWindow):
         for url in event.mimeData().urls():
             path = url.toLocalFile()
             if os.path.isfile(path):
-                self._f_path.setText(path)
-                self._up_file_hint()
-                self._d_src.setText(path)
+                # 判断当前标签页
+                idx = self.findChild(QTabWidget).currentIndex()
+                if idx == 4:  # Meta 标签页
+                    self._show_meta(path)
+                else:
+                    self._f_path.setText(path)
+                    self._up_file_hint()
+                    self._d_src.setText(path)
             elif os.path.isdir(path):
                 self._d_src.setText(path)
             self._log(f"拖入: {path}")
@@ -196,6 +201,7 @@ class MSecretWindow(QMainWindow):
         tabs.addTab(self._build_file_tab(), "  文件加解密  ")
         tabs.addTab(self._build_folder_tab(), "  文件夹加解密  ")
         tabs.addTab(self._build_text_tab(), "  文本加解密  ")
+        tabs.addTab(self._build_meta_tab(), "  图片Meta  ")
         tl.addWidget(tabs)
         root.addWidget(top)
 
@@ -531,6 +537,127 @@ class MSecretWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "错误", f"操作失败:\n{e}")
             self._log(f"[错误] 文本加解密失败: {e}")
+
+    # ================================================================
+    # 标签页 5 — 图片 Meta 查看器
+    # ================================================================
+
+    def _build_meta_tab(self):
+        page = QWidget(); layout = QVBoxLayout(page); layout.setSpacing(6)
+
+        # 提示 + 浏览按钮
+        top = QHBoxLayout()
+        top.addWidget(QLabel("拖入图片或点击浏览，查看 EXIF / 元数据"))
+        top.addStretch()
+        btn = QPushButton("浏览图片", clicked=self._on_browse_meta_image)
+        top.addWidget(btn)
+        layout.addLayout(top)
+
+        # 左右分栏: 图片 | Meta
+        split = QSplitter(Qt.Orientation.Horizontal)
+
+        # 左: 图片显示
+        left = QScrollArea()
+        left.setWidgetResizable(True)
+        left.setStyleSheet("QScrollArea { background: #1e1e2e; border: 1px solid #45475a; border-radius: 6px; }")
+        self._meta_img = QLabel("将图片拖入此区域")
+        self._meta_img.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._meta_img.setMinimumSize(280, 300)
+        self._meta_img.setStyleSheet("color: #6c7086; font-size: 14px;")
+        self._meta_img.setAcceptDrops(True)
+        left.setWidget(self._meta_img)
+        split.addWidget(left)
+
+        # 右: Meta 信息
+        right = QWidget()
+        rl = QVBoxLayout(right); rl.setContentsMargins(0, 0, 0, 0)
+        rl.addWidget(QLabel("图片元数据", objectName="subtitleLabel"))
+        self._meta_text = QPlainTextEdit()
+        self._meta_text.setReadOnly(True)
+        self._meta_text.setPlaceholderText("选择图片后显示元数据...")
+        self._meta_text.setStyleSheet("font-size: 12px;")
+        rl.addWidget(self._meta_text)
+        split.addWidget(right)
+
+        split.setSizes([400, 400])
+        layout.addWidget(split)
+        return page
+
+    def _on_browse_meta_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择图片", "",
+            "图片文件 (*.jpg *.jpeg *.png *.gif *.bmp *.webp *.tiff);;所有文件 (*.*)")
+        if path: self._show_meta(path)
+
+    def _show_meta(self, path: str):
+        """读取并显示图片元数据。"""
+        try:
+            from PIL import Image, ExifTags
+            img = Image.open(path)
+            info_lines = []
+
+            # 基本信息
+            info_lines.append(f"文件名: {os.path.basename(path)}")
+            info_lines.append(f"文件大小: {os.path.getsize(path):,} 字节")
+            info_lines.append(f"格式: {img.format}  |  模式: {img.mode}")
+            info_lines.append(f"尺寸: {img.width} × {img.height} 像素")
+            info_lines.append(f"DPI: {img.info.get('dpi', '未知')}")
+            info_lines.append("")
+
+            # EXIF
+            exif = img.getexif()
+            if exif:
+                info_lines.append("──── EXIF ────")
+                for tag_id, value in exif.items():
+                    tag_name = ExifTags.TAGS.get(tag_id, f"未知(0x{tag_id:04X})")
+                    # 跳过二进制大字段
+                    if tag_name in ("MakerNote", "PrintImageMatching", "SceneType"):
+                        value = f"<{len(value)} bytes>"
+                    elif isinstance(value, bytes):
+                        try: value = value.decode("ascii", errors="replace").rstrip("\x00")
+                        except: value = f"<{len(value)} bytes>"
+                    elif isinstance(value, tuple) and len(value) == 2 and all(isinstance(v, int) for v in value):
+                        # 分数 (numerator, denominator)
+                        if value[1] != 0:
+                            value = f"{value[0]}/{value[1]} ({value[0]/value[1]:.4f})"
+                    info_lines.append(f"  {tag_name}: {value}")
+
+                # GPS
+                gps = exif.get_ifd(ExifTags.IFD.GPSInfo)
+                if gps:
+                    info_lines.append("")
+                    info_lines.append("──── GPS ────")
+                    for key, val in gps.items():
+                        tag = ExifTags.GPSTAGS.get(key, f"Tag{key}")
+                        info_lines.append(f"  {tag}: {val}")
+            else:
+                info_lines.append("(无 EXIF 数据)")
+
+            # 其他 info
+            other = {k: v for k, v in img.info.items()
+                     if k not in ("exif", "dpi", "icc_profile")}
+            if other:
+                info_lines.append("")
+                info_lines.append("──── 其他 ────")
+                for k, v in other.items():
+                    info_lines.append(f"  {k}: {v}")
+
+            self._meta_text.setPlainText("\n".join(info_lines))
+
+            # 显示缩略图
+            thumb = img.copy()
+            thumb.thumbnail((600, 600))
+            from PIL.ImageQt import ImageQt
+            qimg = ImageQt(thumb)
+            pix = QPixmap.fromImage(qimg)
+            self._meta_img.setPixmap(pix)
+            self._meta_img.setScaledContents(True)
+            self._meta_img.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            self._log(f"已加载图片: {os.path.basename(path)}")
+        except Exception as e:
+            self._meta_text.setPlainText(f"读取失败:\n{e}")
+            self._log(f"[错误] 图片加载失败: {e}")
 
     # ================================================================
     # 通用方法
