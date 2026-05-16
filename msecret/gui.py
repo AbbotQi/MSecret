@@ -285,11 +285,9 @@ class MSecretWindow(QMainWindow):
         self._f_out = _phint(""); fl.addWidget(self._f_out)
         layout.addWidget(fg)
 
-        # 密码 + 安全 + 伪装 合并卡片
-        self._f_pwd_card = QGroupBox("加密设置")
+        # 密码 (仅密码模式显示)
+        self._f_pwd_card = QGroupBox("密码设置")
         gl = QVBoxLayout(self._f_pwd_card); gl.setSpacing(4)
-
-        # 密码行: 密码 | 确认密码 | 强度
         r1 = QHBoxLayout()
         r1.addWidget(QLabel("密码:"))
         self._f_pwd = QLineEdit(); self._f_pwd.setEchoMode(QLineEdit.EchoMode.Password)
@@ -305,8 +303,11 @@ class MSecretWindow(QMainWindow):
         r1.addWidget(self._f_pw_bar)
         self._f_pw_lbl = _hint(""); r1.addWidget(self._f_pw_lbl)
         gl.addLayout(r1)
+        layout.addWidget(self._f_pwd_card)
 
-        # 设置行: 尝试次数 | 伪装 | 擦除
+        # 安全 + 伪装 (两种模式通用)
+        sec = QGroupBox("安全与伪装设置")
+        sl = QVBoxLayout(sec); sl.setSpacing(4)
         r2 = QHBoxLayout()
         r2.addWidget(QLabel("尝试:"))
         self._f_att = QSpinBox(); self._f_att.setRange(0, 255); self._f_att.setMaximumWidth(60)
@@ -320,8 +321,8 @@ class MSecretWindow(QMainWindow):
         self._f_shred.setToolTip("加密成功后用随机数据覆写并删除原始文件")
         r2.addWidget(self._f_shred)
         r2.addStretch()
-        gl.addLayout(r2)
-        layout.addWidget(self._f_pwd_card)
+        sl.addLayout(r2)
+        layout.addWidget(sec)
 
         # 载体 (伪装时显示)
         self._f_carrier_card = QWidget()
@@ -376,10 +377,9 @@ class MSecretWindow(QMainWindow):
         pl.addLayout(dr)
         layout.addWidget(pg)
 
-        # 密码 + 安全 + 伪装 合并
-        self._d_pwd_card = QGroupBox("加密设置")
+        # 密码 (仅密码模式显示)
+        self._d_pwd_card = QGroupBox("密码设置")
         pc = QVBoxLayout(self._d_pwd_card); pc.setSpacing(4)
-
         r1 = QHBoxLayout()
         r1.addWidget(QLabel("密码:"))
         self._d_pwd = QLineEdit(); self._d_pwd.setEchoMode(QLineEdit.EchoMode.Password)
@@ -395,19 +395,24 @@ class MSecretWindow(QMainWindow):
         r1.addWidget(self._d_pw_bar)
         self._d_pw_lbl = _hint(""); r1.addWidget(self._d_pw_lbl)
         pc.addLayout(r1)
+        layout.addWidget(self._d_pwd_card)
 
+        # 安全 + 伪装 (两种模式通用)
+        sec = QGroupBox("安全与伪装设置")
+        sl = QVBoxLayout(sec); sl.setSpacing(4)
         r2 = QHBoxLayout()
         r2.addWidget(QLabel("尝试:"))
         self._d_att = QSpinBox(); self._d_att.setRange(0, 255); self._d_att.setMaximumWidth(60)
         r2.addWidget(self._d_att)
         r2.addWidget(QLabel("伪装:"))
         self._d_dis = QComboBox(); self._d_dis.addItems([m["name"] for m in disguise.get_methods().values()])
+        self._d_dis.currentTextChanged.connect(self._on_folder_dis_change)
         r2.addWidget(self._d_dis)
         self._d_shred = QCheckBox("擦除原文件")
         r2.addWidget(self._d_shred)
         r2.addStretch()
-        pc.addLayout(r2)
-        layout.addWidget(self._d_pwd_card)
+        sl.addLayout(r2)
+        layout.addWidget(sec)
 
         # 载体文件 (伪装需要时显示)
         self._d_carrier_card = QWidget()
@@ -417,9 +422,6 @@ class MSecretWindow(QMainWindow):
         cr.addWidget(QPushButton("浏览", clicked=self._on_browse_folder_carrier))
         self._d_carrier_card.setVisible(False)
         layout.addWidget(self._d_carrier_card)
-
-        # 侦听伪装切换
-        self._d_dis.currentTextChanged.connect(self._on_folder_dis_change)
 
         br = QHBoxLayout(); br.addStretch()
         br.addWidget(QPushButton("  加密文件夹  ", objectName="encryptBtn", clicked=self._on_encrypt_folder))
