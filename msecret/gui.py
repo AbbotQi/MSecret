@@ -1251,21 +1251,26 @@ class MSecretWindow(QMainWindow):
         if single:
             if pwd_mode and pw is None: return  # type: ignore[arg-type]
             out = os.path.join(dst, os.path.basename(src.rstrip(os.sep)) + sfx)
-            self._run_task(lambda cb, ma=max_att: self._enc_single(src, out, pwd_mode, ma, dk, m, carrier, cb), "加密打包")
+            # 在主线程捕获密码，避免WorkerThread访问Qt控件
+            _pwd = self._d_pwd.text() if pwd_mode else ""
+            _pub = self.public_key_pem
+            self._run_task(lambda cb, ma=max_att: self._enc_single(src, out, pwd_mode, ma, dk, m, carrier, _pwd, _pub, cb), "加密打包")
         else:
             if pwd_mode:
-                self._run_task(lambda cb, ma=max_att: self._enc_multi(src, dst, pw, None, ma, dk, m, carrier, cb), "加密")  # type: ignore[arg-type]
+                _pwd = pw
+                self._run_task(lambda cb, ma=max_att: self._enc_multi(src, dst, _pwd, None, ma, dk, m, carrier, cb), "加密")  # type: ignore[arg-type]
             else:
                 if not self.public_key_pem: return QMessageBox.warning(self, "提示", "请先生成或加载公钥。")
-                self._run_task(lambda cb, ma=max_att: self._enc_multi(src, dst, None, self.public_key_pem, ma, dk, m, carrier, cb), "加密")
+                _pub = self.public_key_pem
+                self._run_task(lambda cb, ma=max_att: self._enc_multi(src, dst, None, _pub, ma, dk, m, carrier, cb), "加密")
 
-    def _enc_single(self, src, out, pwd_mode, max_att, dk, m, carrier, cb):
+    def _enc_single(self, src, out, pwd_mode, max_att, dk, m, carrier, pwd, pub_pem, cb):
         tmp = tempfile.mktemp(suffix=".mse")
         try:
             if pwd_mode:
-                crypto.encrypt_folder_to_file_password(src, tmp, self._d_pwd.text(), None, max_att, compress=True)
+                crypto.encrypt_folder_to_file_password(src, tmp, pwd, None, max_att, compress=True)
             else:
-                crypto.encrypt_folder_to_file_rsa(src, tmp, self.public_key_pem, None, max_att, compress=True)  # type: ignore[arg-type]
+                crypto.encrypt_folder_to_file_rsa(src, tmp, pub_pem, None, max_att, compress=True)
             if not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
                 raise RuntimeError("加密后临时文件为空或不存在，请检查源文件夹权限")
             with open(tmp, "rb") as f: enc = f.read()
@@ -1321,10 +1326,15 @@ class MSecretWindow(QMainWindow):
         if single:
             if not os.path.isfile(src): return QMessageBox.warning(self, "提示", "打包解密时源必须是加密文件。")
             if pwd_mode:
-                pw = self._d_pwd.text()
-                if not pw: return QMessageBox.warning(self, "提示", "请输入密码。")
-            elif not self.private_key_pem: return QMessageBox.warning(self, "提示", "请先生成或加载私钥。")
-            self._run_task(lambda cb: self._dec_single(src, dst, pwd_mode, cb), "解密解包")
+                _pwd = self._d_pwd.text()
+                if not _pwd: return QMessageBox.warning(self, "提示", "请输入密码。")
+                _priv = None
+            elif not self.private_key_pem:
+                return QMessageBox.warning(self, "提示", "请先生成或加载私钥。")
+            else:
+                _pwd = ""
+                _priv = self.private_key_pem
+            self._run_task(lambda cb: self._dec_single(src, dst, pwd_mode, _pwd, _priv, cb), "解密解包")
         else:
             if pwd_mode:
                 pw = self._d_pwd.text()
@@ -1336,9 +1346,9 @@ class MSecretWindow(QMainWindow):
                     src, dst, self.private_key_pem, None, cb  # type: ignore[arg-type]
                 ), "解密")
 
-    def _dec_single(self, src, dst, pwd_mode, cb):
-        if pwd_mode: crypto.decrypt_folder_from_file_password(src, dst, self._d_pwd.text(), cb)
-        else: crypto.decrypt_folder_from_file_rsa(src, dst, self.private_key_pem, None, cb)  # type: ignore[arg-type]
+    def _dec_single(self, src, dst, pwd_mode, pwd, priv_pem, cb):
+        if pwd_mode: crypto.decrypt_folder_from_file_password(src, dst, pwd, cb)
+        else: crypto.decrypt_folder_from_file_rsa(src, dst, priv_pem, None, cb)  # type: ignore[arg-type]
 
     def _on_preview_folder(self):
         src = self._d_src.text()
