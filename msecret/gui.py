@@ -1266,9 +1266,17 @@ class MSecretWindow(QMainWindow):
                 crypto.encrypt_folder_to_file_password(src, tmp, self._d_pwd.text(), None, max_att, compress=True)
             else:
                 crypto.encrypt_folder_to_file_rsa(src, tmp, self.public_key_pem, None, max_att, compress=True)  # type: ignore[arg-type]
+            if not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+                raise RuntimeError("加密后临时文件为空或不存在，请检查源文件夹权限")
             with open(tmp, "rb") as f: enc = f.read()
-            if dk != "none" and m.get("embed"): m["embed"](enc, carrier, out)  # type: ignore[arg-type]
-            else: open(out, "wb").write(enc)
+            if not enc:
+                raise RuntimeError("加密数据为空")
+            if dk != "none" and m.get("embed"):
+                if not callable(m.get("embed")):
+                    raise RuntimeError(f"伪装方式 '{dk}' 无效")
+                m["embed"](enc, carrier, out)  # type: ignore[arg-type]
+            else:
+                open(out, "wb").write(enc)
         finally:
             if os.path.exists(tmp): os.remove(tmp)
         if cb: cb(2, 2)
@@ -1289,6 +1297,8 @@ class MSecretWindow(QMainWindow):
             try:
                 enc = crypto.encrypt_file_password_to_bytes(fp, pwd, max_att, compress=True) if pwd \
                       else crypto.encrypt_file_rsa_to_bytes(fp, pub_pem, max_att, compress=True)
+                if not isinstance(enc, bytes) or len(enc) == 0:
+                    raise RuntimeError(f"加密结果异常: {type(enc)}")
                 if dk != "none" and m.get("embed"): m["embed"](enc, carrier, out)  # type: ignore[arg-type]
                 else: open(out, "wb").write(enc)
                 return (idx, (fp, out))

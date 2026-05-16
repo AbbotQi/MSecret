@@ -113,6 +113,8 @@ def _default_kdf() -> int:
 # ---------- 底层加解密 ----------
 
 def _encrypt_data(plaintext: bytes, key: bytes) -> tuple[bytes, bytes]:
+    if not isinstance(plaintext, bytes):
+        raise MSecretError(f"加密数据异常: 期望 bytes 但收到 {type(plaintext).__name__}")
     nonce = os.urandom(NONCE_SIZE)
     return nonce, AESGCM(key).encrypt(nonce, plaintext, None)
 
