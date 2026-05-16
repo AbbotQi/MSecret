@@ -113,76 +113,90 @@ def _base64_extract(disguised_path: str) -> bytes:
 
 
 def _lsb_embed(encrypted_data: bytes, carrier_image_path: str, output_path: str) -> None:
-    """将加密数据嵌入图片像素 LSB，输出为 PNG 以避免压缩损失。"""
+    """将加密数据嵌入图片像素 LSB，输出为 PNG。内存优化版。"""
     if not _HAS_PILLOW:
         raise ImportError("LSB 隐写需要安装 Pillow: pip install Pillow")
 
     img = Image.open(carrier_image_path).convert("RGB")
+    w, h = img.size
+    total_pixels = w * h
+    capacity_bits = total_pixels * 3
+    needed_bits = len(encrypted_data) * 8 + 64
+
+    if needed_bits > capacity_bits:
+        raise ValueError(
+            f"图片容量不足: 需要 {needed_bits:,} 位 ({needed_bits//8:,} 字节)\n"
+            f"图片可用: {capacity_bits:,} 位 ({capacity_bits//8:,} 字节)\n"
+            f"建议使用更大的载体图片或缩小加密数据"
+        )
+
+    # 构建长度头 (64 位) + 数据 → 合并到一个 bytes 对象中
+    header = struct.pack(">Q", len(encrypted_data))
+    all_data = header + encrypted_data
+    total_bits = len(all_data) * 8
+
+    # 逐像素写入 LSB，不建全量 bits 列表
     pixels = _get_pixels(img)
-
-    capacity = len(pixels) * 3  # RGB 三通道
-    needed = len(encrypted_data) * 8 + 64  # 64 位存储数据长度
-    if needed > capacity:
-        raise ValueError(f"图片容量不足: 需要 {needed} 位, 可用 {capacity} 位")
-
-    # 构建比特流: 64 位长度头 + 数据
-    bits: list[int] = []
-    for b in struct.pack(">Q", len(encrypted_data)):
-        for shift in range(7, -1, -1):
-            bits.append((b >> shift) & 1)
-    for b in encrypted_data:
-        for shift in range(7, -1, -1):
-            bits.append((b >> shift) & 1)
-
-    # 写入像素 LSB
     new_pixels: list[tuple[int, int, int]] = []
+    chunk = []
     bi = 0
-    for r, g, b in pixels:
-        nr = (r & 0xFE) | (bits[bi] if bi < len(bits) else 0)
-        bi += 1
-        ng = (g & 0xFE) | (bits[bi] if bi < len(bits) else 0)
-        bi += 1
-        nb = (b & 0xFE) | (bits[bi] if bi < len(bits) else 0)
-        bi += 1
-        new_pixels.append((nr, ng, nb))
 
-    new_img = Image.new("RGB", img.size)
+    for r, g, b in pixels:
+        # 从 all_data 中按位索引取值
+        def _bit(pos):
+            if pos >= total_bits: return 0
+            return (all_data[pos >> 3] >> (7 - (pos & 7))) & 1
+
+        nr = (r & 0xFE) | _bit(bi); bi += 1
+        ng = (g & 0xFE) | _bit(bi); bi += 1
+        nb = (b & 0xFE) | _bit(bi); bi += 1
+        chunk.append((nr, ng, nb))
+
+        # 分批写入，减少内存
+        if len(chunk) >= 65536:
+            new_pixels.extend(chunk)
+            chunk.clear()
+
+    if chunk:
+        new_pixels.extend(chunk)
+
+    new_img = Image.new("RGB", (w, h))
     new_img.putdata(new_pixels)
     new_img.save(output_path, format="PNG")
 
 
 def _lsb_extract(disguised_path: str) -> bytes:
-    """从 LSB 隐写的 PNG 中提取加密数据。"""
+    """从 LSB 隐写的 PNG 中提取加密数据。单次遍历像素。"""
     if not _HAS_PILLOW:
         raise ImportError("LSB 隐写需要安装 Pillow: pip install Pillow")
 
     img = Image.open(disguised_path).convert("RGB")
     pixels = _get_pixels(img)
 
-    bits: list[int] = []
+    buf = 0
+    bit_count = 0
+    byte_buf = bytearray()
+    data_len = None
+
     for r, g, b in pixels:
-        bits.append(r & 1)
-        bits.append(g & 1)
-        bits.append(b & 1)
+        for v in (r & 1, g & 1, b & 1):
+            buf = (buf << 1) | v
+            bit_count += 1
+            if bit_count == 8:
+                byte_buf.append(buf)
+                buf = 0
+                bit_count = 0
+                # 检查是否已读到长度头
+                if data_len is None and len(byte_buf) == 8:
+                    data_len = struct.unpack(">Q", bytes(byte_buf))[0]
+                    byte_buf.clear()
+                    if data_len == 0:
+                        return b""
+                # 数据已读完
+                if data_len is not None and len(byte_buf) >= data_len:
+                    return bytes(byte_buf[:data_len])
 
-    # 读取 64 位长度
-    length_bytes = bytearray(8)
-    for i in range(8):
-        byte = 0
-        for j in range(8):
-            byte = (byte << 1) | bits[i * 8 + j]
-        length_bytes[i] = byte
-    data_len = struct.unpack(">Q", bytes(length_bytes))[0]
-
-    # 读取数据
-    data = bytearray(data_len)
-    for i in range(data_len):
-        byte = 0
-        for j in range(8):
-            byte = (byte << 1) | bits[64 + i * 8 + j]
-        data[i] = byte
-
-    return bytes(data)
+    return b""
 
 
 # ---------- 注册表 ----------
