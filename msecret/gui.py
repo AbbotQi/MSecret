@@ -553,20 +553,33 @@ class MSecretWindow(QMainWindow):
         top.addWidget(btn)
         layout.addLayout(top)
 
-        # 左右分栏: 图片 | Meta
+        # 左右分栏: 图片+LSB | Meta
         split = QSplitter(Qt.Orientation.Horizontal)
 
-        # 左: 图片显示
-        left = QScrollArea()
-        left.setWidgetResizable(True)
-        left.setStyleSheet("QScrollArea { background: #1e1e2e; border: 1px solid #45475a; border-radius: 6px; }")
+        # 左: 图片 + LSB 平面
+        left_panel = QWidget()
+        ll = QVBoxLayout(left_panel); ll.setContentsMargins(0, 0, 0, 0); ll.setSpacing(4)
+
         self._meta_img = QLabel("将图片拖入此区域")
         self._meta_img.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._meta_img.setMinimumSize(280, 300)
-        self._meta_img.setStyleSheet("color: #6c7086; font-size: 14px;")
+        self._meta_img.setMinimumSize(280, 260)
+        self._meta_img.setStyleSheet("color: #6c7086; font-size: 14px; background: #1e1e2e; border: 1px solid #45475a; border-radius: 6px;")
         self._meta_img.setAcceptDrops(True)
-        left.setWidget(self._meta_img)
-        split.addWidget(left)
+        ll.addWidget(self._meta_img, 1)
+
+        self._meta_lsb_img = QLabel("")
+        self._meta_lsb_img.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._meta_lsb_img.setMinimumHeight(160)
+        self._meta_lsb_img.setStyleSheet("background: #1e1e2e; border: 1px solid #45475a; border-radius: 6px;")
+        self._meta_lsb_img.setVisible(False)
+        ll.addWidget(self._meta_lsb_img)
+
+        self._meta_lsb_label = QLabel("", objectName="hintLabel")
+        self._meta_lsb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._meta_lsb_label.setVisible(False)
+        ll.addWidget(self._meta_lsb_label)
+
+        split.addWidget(left_panel)
 
         # 右: Meta 信息
         right = QWidget()
@@ -767,7 +780,7 @@ class MSecretWindow(QMainWindow):
                 for k, v in other.items():
                     info_lines.append(f"  {k}: {v}")
 
-            # ---- LSB 隐写检测 ----
+            # ---- LSB 隐写检测 (增强版) ----
             if img.mode in ("RGB", "RGBA", "L"):
                 info_lines.append("")
                 info_lines.append("──── LSB 隐写检测 ────")
@@ -775,63 +788,123 @@ class MSecretWindow(QMainWindow):
                     rgb = img.convert("RGB")
                     px = list(rgb.getdata())
                     total = len(px)
-                    # 统计 LSB
+                    w, h = rgb.size
                     lsb_r = [p[0] & 1 for p in px]
                     lsb_g = [p[1] & 1 for p in px]
                     lsb_b = [p[2] & 1 for p in px]
-                    # 每个通道的 0/1 比例
-                    r0 = lsb_r.count(0)
-                    g0 = lsb_g.count(0)
-                    b0 = lsb_b.count(0)
-                    r_pct = abs(r0 / total - 0.5) * 100
-                    g_pct = abs(g0 / total - 0.5) * 100
-                    b_pct = abs(b0 / total - 0.5) * 100
 
-                    # Chi-squared 检验
-                    def chi2(obs0, obs1):
-                        exp = (obs0 + obs1) / 2
-                        if exp == 0: return 0
-                        return (obs0 - exp) ** 2 / exp + (obs1 - exp) ** 2 / exp
+                    # --- 全局 Chi² ---
+                    def chi2(o0, o1):
+                        e = (o0 + o1) / 2
+                        return (o0 - e) ** 2 / e + (o1 - e) ** 2 / e if e > 0 else 0
 
-                    chi2_r = chi2(r0, total - r0)
-                    chi2_g = chi2(g0, total - g0)
-                    chi2_b = chi2(b0, total - b0)
-                    max_chi2 = max(chi2_r, chi2_g, chi2_b)
+                    r0, g0, b0 = lsb_r.count(0), lsb_g.count(0), lsb_b.count(0)
+                    chi2_g = (chi2(r0, total - r0) + chi2(g0, total - g0) + chi2(b0, total - b0)) / 3
+                    r_bias = abs(r0 / total - 0.5) * 100
+                    g_bias = abs(g0 / total - 0.5) * 100
+                    b_bias = abs(b0 / total - 0.5) * 100
+                    max_bias = max(r_bias, g_bias, b_bias)
 
-                    info_lines.append(f"  像素总数: {total:,}")
-                    info_lines.append(f"  LSB 0/1 偏差 — R: {r_pct:.2f}%  G: {g_pct:.2f}%  B: {b_pct:.2f}%")
-                    info_lines.append(f"  Chi² 统计量 — R: {chi2_r:.2f}  G: {chi2_g:.2f}  B: {chi2_b:.2f}")
-                    info_lines.append(f"  (Chi² < 3.84 为正常；值越大 LSB 越不均匀)")
+                    # --- 分块 Chi² (检测局部隐写) ---
+                    block_size = 256  # 256x256 blocks
+                    n_blocks = 0
+                    block_chi2s = []
+                    for by in range(0, h, block_size):
+                        for bx in range(0, w, block_size):
+                            # 采样 block
+                            r0b, r1b = 0, 0
+                            cnt = 0
+                            for y in range(by, min(by + block_size, h)):
+                                for x in range(bx, min(bx + block_size, w)):
+                                    idx = y * w + x
+                                    if lsb_r[idx] == 0: r0b += 1
+                                    else: r1b += 1
+                                    cnt += 1
+                            if cnt >= 1024:  # 足够大的块
+                                block_chi2s.append(chi2(r0b, r1b))
+                                n_blocks += 1
 
-                    # 判断
-                    if max_chi2 < 3.84 and max(r_pct, g_pct, b_pct) < 2.0:
-                        info_lines.append("  ✓ 结论: LSB 分布均匀，未检测到明显隐写痕迹")
-                    elif max_chi2 < 10 and max(r_pct, g_pct, b_pct) < 5.0:
-                        info_lines.append("  ⚠ 结论: LSB 轻微异常，可能含少量隐藏数据或为 JPEG 重压缩噪声")
-                    else:
-                        info_lines.append("  ✗ 结论: LSB 分布显著不均，高度怀疑含有隐写 / 水印数据")
+                    block_chi2_avg = sum(block_chi2s) / len(block_chi2s) if block_chi2s else 0
+                    block_chi2_max = max(block_chi2s) if block_chi2s else 0
+                    suspicious_blocks = sum(1 for c in block_chi2s if c > 10)
 
-                    # LSB 平面可视化 (ASCII heatmap 缩略)
-                    sample = min(total, 1600)  # 40x40
-                    step = max(1, total // sample)
+                    # --- Sample Pair 容量估计 ---
+                    # Pair: pixels differing only in LSB
+                    pairs = 0
+                    bits_flipped = 0
+                    for i in range(0, total - 1, 2):
+                        if (px[i][0] >> 1) == (px[i+1][0] >> 1):  # same high bits
+                            pairs += 1
+                            if (px[i][0] & 1) != (px[i+1][0] & 1):
+                                bits_flipped += 1
+                    sp_ratio = bits_flipped / max(pairs, 1)
+                    estimated_capacity = total * sp_ratio / 8  # bytes
+
+                    # --- 综合风险评分 (0-100) ---
+                    risk = 0
+                    if chi2_g > 3.84: risk += min(20, chi2_g * 3)
+                    if max_bias > 2: risk += min(15, max_bias * 5)
+                    if suspicious_blocks > 0: risk += min(30, suspicious_blocks * 10)
+                    if sp_ratio > 0.55: risk += min(25, (sp_ratio - 0.5) * 200)
+                    risk = min(100, risk)
+
+                    # 风险等级
+                    if risk < 15: level = "✓ 安全"
+                    elif risk < 35: level = "⚠ 轻微可疑"
+                    elif risk < 60: level = "⚠ 可疑"
+                    else: level = "✗ 高危险"
+
+                    info_lines.append(f"  图片尺寸: {w}×{h}  |  像素总数: {total:,}")
+                    info_lines.append(f"  分块数: {n_blocks} (各 {block_size}×{block_size})")
                     info_lines.append("")
-                    info_lines.append("  LSB 平面 (R通道 40×40 缩略, █=LSB=1  ░=LSB=0):")
-                    row = []
-                    for i in range(0, sample, 40):
-                        line = "  "
-                        for j in range(40):
-                            idx = (i + j) * step
-                            if idx < total:
-                                line += "█" if lsb_r[idx] else "░"
-                        info_lines.append(line)
+                    info_lines.append(f"  ── 全局 LSB 统计 ──")
+                    info_lines.append(f"  LSB 偏差: R {r_bias:.2f}%  G {g_bias:.2f}%  B {b_bias:.2f}%")
+                    info_lines.append(f"  全局 Chi²: {chi2_g:.2f}  (<3.84 正常)")
+                    info_lines.append("")
+                    info_lines.append(f"  ── 分块扫描 ──")
+                    info_lines.append(f"  平均 Chi²: {block_chi2_avg:.2f}")
+                    info_lines.append(f"  最大 Chi²: {block_chi2_max:.2f}")
+                    info_lines.append(f"  可疑分块: {suspicious_blocks}/{n_blocks} (Chi²>10)")
+                    info_lines.append("")
+                    info_lines.append(f"  ── Sample Pair 分析 ──")
+                    info_lines.append(f"  SP 比率: {sp_ratio:.4f}  (0.50=自然, >0.55=异常)")
+                    info_lines.append(f"  估计隐藏容量: {estimated_capacity:,.0f} 字节 ({estimated_capacity/total*100:.1f}% 像素)")
+                    info_lines.append("")
+                    info_lines.append(f"  ── 综合风险评分: {risk:.0f}/100  [{level}] ──")
+
+                    # --- LSB 平面图 (缩略) ---
+                    try:
+                        lsb_plane = Image.new("L", (w, h))
+                        lsb_data = bytes((lsb_r[i] | (lsb_g[i] << 1) | (lsb_b[i] << 2)) * 85
+                                        for i in range(total))
+                        lsb_plane.putdata(list(lsb_data))
+                        lsb_thumb = lsb_plane.copy()
+                        lsb_thumb.thumbnail((400, 300))
+                        from PIL.ImageQt import ImageQt
+                        qimg2 = ImageQt(lsb_thumb)
+                        pix2 = QPixmap.fromImage(qimg2)
+                        self._meta_lsb_img.setPixmap(pix2)
+                        self._meta_lsb_img.setScaledContents(True)
+                        self._meta_lsb_img.setVisible(True)
+                        self._meta_lsb_label.setText("▼ LSB 平面 (R+G+B 通道叠加)")
+                        self._meta_lsb_label.setVisible(True)
+                    except Exception:
+                        self._meta_lsb_img.setVisible(False)
+                        self._meta_lsb_label.setVisible(False)
+
                 except Exception as e:
                     info_lines.append(f"  分析失败: {e}")
+                    self._meta_lsb_img.setVisible(False)
+                    self._meta_lsb_label.setVisible(False)
+            else:
+                self._meta_lsb_img.setVisible(False)
+                self._meta_lsb_label.setVisible(False)
 
             self._meta_text.setPlainText("\n".join(info_lines))
 
             # 显示缩略图
             thumb = img.copy()
-            thumb.thumbnail((600, 600))
+            thumb.thumbnail((600, 450))
             from PIL.ImageQt import ImageQt
             qimg = ImageQt(thumb)
             pix = QPixmap.fromImage(qimg)
