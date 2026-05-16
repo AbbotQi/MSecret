@@ -597,6 +597,7 @@ class MSecretWindow(QMainWindow):
             info_lines = []
 
             # 基本信息
+            stat = os.stat(path)
             info_lines.append(f"文件名: {os.path.basename(path)}")
             info_lines.append(f"文件大小: {os.path.getsize(path):,} 字节")
             info_lines.append(f"格式: {img.format}  |  模式: {img.mode}")
@@ -604,8 +605,17 @@ class MSecretWindow(QMainWindow):
             info_lines.append(f"DPI: {img.info.get('dpi', '未知')}")
             info_lines.append("")
 
+            # 文件时间
+            info_lines.append("──── 文件时间 ────")
+            info_lines.append(f"  创建时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stat.st_ctime))}")
+            info_lines.append(f"  修改时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stat.st_mtime))}")
+            info_lines.append("")
+
             # EXIF
             exif = img.getexif()
+            # 预先提取拍摄时间以便高亮
+            date_taken = None
+            date_digitized = None
             if exif:
                 info_lines.append("──── EXIF ────")
                 for tag_id, value in exif.items():
@@ -617,9 +627,11 @@ class MSecretWindow(QMainWindow):
                         try: value = value.decode("ascii", errors="replace").rstrip("\x00")
                         except: value = f"<{len(value)} bytes>"
                     elif isinstance(value, tuple) and len(value) == 2 and all(isinstance(v, int) for v in value):
-                        # 分数 (numerator, denominator)
                         if value[1] != 0:
                             value = f"{value[0]}/{value[1]} ({value[0]/value[1]:.4f})"
+                    # 记录时间标签
+                    if tag_name == "DateTimeOriginal": date_taken = str(value)
+                    if tag_name == "DateTimeDigitized": date_digitized = str(value)
                     info_lines.append(f"  {tag_name}: {value}")
 
                 # GPS
@@ -632,6 +644,15 @@ class MSecretWindow(QMainWindow):
                         info_lines.append(f"  {tag}: {val}")
             else:
                 info_lines.append("(无 EXIF 数据)")
+
+            # 时间摘要 (拍摄时间优先)
+            if date_taken or date_digitized:
+                info_lines.append("")
+                info_lines.append("──── 时间摘要 ────")
+                if date_taken:
+                    info_lines.append(f"  ★ 拍摄时间: {date_taken}")
+                if date_digitized:
+                    info_lines.append(f"    数字化时间: {date_digitized}")
 
             # 其他 info
             other = {k: v for k, v in img.info.items()
