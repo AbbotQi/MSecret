@@ -2,3 +2,7 @@ __pycache__/
 .claude/
 *.pyc
 *.pyo
+build/
+dist/
+*.spec
+
