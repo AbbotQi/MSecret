@@ -590,14 +590,85 @@ class MSecretWindow(QMainWindow):
         if path: self._show_meta(path)
 
     def _show_meta(self, path: str):
-        """读取并显示图片元数据。"""
+        """读取并显示图片元数据，包含深度时间溯源。"""
         try:
             from PIL import Image, ExifTags
+            import re
             img = Image.open(path)
             info_lines = []
 
-            # 基本信息
+            # ---- 所有时间来源收集 ----
             stat = os.stat(path)
+            sources = []  # (label, datetime_str_or_none, reliability, detail)
+
+            # 文件系统时间 (低可靠性——可能是下载时间)
+            sources.append(("文件创建时间",
+                time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stat.st_ctime)),
+                1, "来源: 文件系统 ctime，取决于下载/复制时刻"))
+            sources.append(("文件修改时间",
+                time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stat.st_mtime)),
+                1, "来源: 文件系统 mtime"))
+
+            # EXIF 时间 (高可靠性)
+            exif = img.getexif()
+            exif_dates = {}
+            if exif:
+                for tag_id, value in exif.items():
+                    tag_name = ExifTags.TAGS.get(tag_id, "")
+                    if tag_name in ("DateTimeOriginal", "DateTimeDigitized", "DateTime"):
+                        try:
+                            val_str = str(value)
+                            if re.match(r'\d{4}[-:]\d{2}[-:]\d{2}', val_str):
+                                exif_dates[tag_name] = val_str
+                        except: pass
+
+            if "DateTimeOriginal" in exif_dates:
+                sources.append(("EXIF 拍摄时间", exif_dates["DateTimeOriginal"],
+                    5, "来源: 相机传感器记录的时刻 ★ 最可靠"))
+            if "DateTimeDigitized" in exif_dates:
+                sources.append(("EXIF 数字化时间", exif_dates["DateTimeDigitized"],
+                    4, "来源: 相机/扫描仪数字化时刻"))
+            if "DateTime" in exif_dates:
+                sources.append(("EXIF 修改时间", exif_dates["DateTime"],
+                    3, "来源: 图像最后一次被软件修改的时刻"))
+
+            # XMP 元数据时间
+            xmp_data = img.info.get("xmp") or img.info.get("xml")
+            if xmp_data and isinstance(xmp_data, (str, bytes)):
+                if isinstance(xmp_data, bytes):
+                    try: xmp_data = xmp_data.decode("utf-8", errors="replace")
+                    except: pass
+                for pattern, label in [
+                    (r'xmp:CreateDate\s*=\s*"([^"]+)"', "XMP 创建时间"),
+                    (r'dc:date\s*=\s*"([^"]+)"', "XMP Dublin Core 日期"),
+                    (r'xmp:ModifyDate\s*=\s*"([^"]+)"', "XMP 修改时间"),
+                ]:
+                    m = re.search(pattern, str(xmp_data))
+                    if m:
+                        sources.append((label, m.group(1), 3,
+                            "来源: 嵌入的 XMP 元数据"))
+
+            # PNG 创建时间
+            if img.format == "PNG":
+                png_time = img.info.get("Creation Time")
+                if png_time:
+                    sources.append(("PNG 创建时间", str(png_time),
+                        4, "来源: PNG tIME 块"))
+
+            # HEIC/HEIF QuickTime 时间
+            if img.format in ("HEIC", "HEIF"):
+                qt_time = img.info.get("quicktime") or img.info.get("creation_time")
+                if qt_time:
+                    sources.append(("QuickTime 创建时间", str(qt_time),
+                        4, "来源: HEIC 容器元数据"))
+
+            # ---- 最佳估计 ----
+            best = max(sources, key=lambda s: s[2]) if sources else None
+            if best and best[2] >= 3:
+                info_lines.append(f"★ 最佳估计创建时间: {best[1]}  ({best[0]})")
+                info_lines.append("")
+
+            # ---- 基本信息 ----
             info_lines.append(f"文件名: {os.path.basename(path)}")
             info_lines.append(f"文件大小: {os.path.getsize(path):,} 字节")
             info_lines.append(f"格式: {img.format}  |  模式: {img.mode}")
@@ -605,22 +676,19 @@ class MSecretWindow(QMainWindow):
             info_lines.append(f"DPI: {img.info.get('dpi', '未知')}")
             info_lines.append("")
 
-            # 文件时间
-            info_lines.append("──── 文件时间 ────")
-            info_lines.append(f"  创建时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stat.st_ctime))}")
-            info_lines.append(f"  修改时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stat.st_mtime))}")
+            # ---- 全部时间来源 ----
+            info_lines.append("──── 时间溯源 (可靠性 ★ 越高越可信) ────")
+            for label, val, rel, note in sources:
+                stars = "★" * rel + "☆" * (5 - rel)
+                info_lines.append(f"  [{stars}] {label}: {val}")
+                info_lines.append(f"         {note}")
             info_lines.append("")
 
-            # EXIF
-            exif = img.getexif()
-            # 预先提取拍摄时间以便高亮
-            date_taken = None
-            date_digitized = None
+            # ---- EXIF 详情 ----
             if exif:
                 info_lines.append("──── EXIF ────")
                 for tag_id, value in exif.items():
                     tag_name = ExifTags.TAGS.get(tag_id, f"未知(0x{tag_id:04X})")
-                    # 跳过二进制大字段
                     if tag_name in ("MakerNote", "PrintImageMatching", "SceneType"):
                         value = f"<{len(value)} bytes>"
                     elif isinstance(value, bytes):
@@ -629,12 +697,8 @@ class MSecretWindow(QMainWindow):
                     elif isinstance(value, tuple) and len(value) == 2 and all(isinstance(v, int) for v in value):
                         if value[1] != 0:
                             value = f"{value[0]}/{value[1]} ({value[0]/value[1]:.4f})"
-                    # 记录时间标签
-                    if tag_name == "DateTimeOriginal": date_taken = str(value)
-                    if tag_name == "DateTimeDigitized": date_digitized = str(value)
                     info_lines.append(f"  {tag_name}: {value}")
 
-                # GPS
                 gps = exif.get_ifd(ExifTags.IFD.GPSInfo)
                 if gps:
                     info_lines.append("")
@@ -645,18 +709,9 @@ class MSecretWindow(QMainWindow):
             else:
                 info_lines.append("(无 EXIF 数据)")
 
-            # 时间摘要 (拍摄时间优先)
-            if date_taken or date_digitized:
-                info_lines.append("")
-                info_lines.append("──── 时间摘要 ────")
-                if date_taken:
-                    info_lines.append(f"  ★ 拍摄时间: {date_taken}")
-                if date_digitized:
-                    info_lines.append(f"    数字化时间: {date_digitized}")
-
-            # 其他 info
+            # ---- 其他 ----
             other = {k: v for k, v in img.info.items()
-                     if k not in ("exif", "dpi", "icc_profile")}
+                     if k not in ("exif", "dpi", "icc_profile", "xmp", "xml")}
             if other:
                 info_lines.append("")
                 info_lines.append("──── 其他 ────")
