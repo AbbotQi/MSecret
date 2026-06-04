@@ -67,6 +67,38 @@ QToolTip { background:#2e2e42; color:#cdd6f4; border:1px solid #45475a; border-r
 
 # ---------- 线程 ----------
 
+class DropLineEdit(QLineEdit):
+    """支持拖拽文件/文件夹的输入框。"""
+    path_dropped = Signal(str)
+
+    def __init__(self, parent=None, folder_mode: bool = False):
+        super().__init__(parent)
+        self._folder_mode = folder_mode
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            self.setStyleSheet(
+                "QLineEdit { background:#262637; color:#cdd6f4; border:2px solid #89b4fa; "
+                "border-radius:6px; padding:7px 10px; }"
+            )
+
+    def dragLeaveEvent(self, event):
+        self.setStyleSheet("")
+
+    def dropEvent(self, event):
+        self.setStyleSheet("")
+        for url in event.mimeData().urls():
+            path = url.toLocalFile()
+            if path:
+                if self._folder_mode and not os.path.isdir(path):
+                    path = os.path.dirname(path)
+                self.setText(path)
+                self.path_dropped.emit(path)
+                break
+
+
 class WorkerThread(QThread):
     progress = Signal(int, int)
     finished = Signal(object)
@@ -280,7 +312,7 @@ class MSecretWindow(QMainWindow):
         fg = QGroupBox("文件操作")
         fl = QVBoxLayout(fg); fl.setSpacing(4)
         fr = QHBoxLayout()
-        self._f_path = QLineEdit(); self._f_path.setPlaceholderText("选择文件或直接拖入...")
+        self._f_path = DropLineEdit(); self._f_path.setPlaceholderText("选择文件或直接拖入...")
         fr.addWidget(self._f_path, 1)
         fr.addWidget(QPushButton("浏览", clicked=self._on_browse_file))
         fl.addLayout(fr)
@@ -322,6 +354,10 @@ class MSecretWindow(QMainWindow):
         self._f_shred = QCheckBox("擦除原文件")
         self._f_shred.setToolTip("加密成功后用随机数据覆写并删除原始文件")
         r2.addWidget(self._f_shred)
+        self._f_integrity = QCheckBox("完整性校验")
+        self._f_integrity.setChecked(True)
+        self._f_integrity.setToolTip("嵌入 SHA-256 哈希，解密时自动校验文件是否被篡改")
+        r2.addWidget(self._f_integrity)
         r2.addStretch()
         sl.addLayout(r2)
         layout.addWidget(sec)
@@ -329,7 +365,7 @@ class MSecretWindow(QMainWindow):
         # 载体 (伪装时显示)
         self._f_carrier_card = QWidget()
         cr2 = QHBoxLayout(self._f_carrier_card); cr2.setContentsMargins(0, 0, 0, 0)
-        self._f_carrier = QLineEdit(); self._f_carrier.setPlaceholderText("载体文件路径...")
+        self._f_carrier = DropLineEdit(); self._f_carrier.setPlaceholderText("载体文件路径...")
         cr2.addWidget(self._f_carrier, 1)
         cr2.addWidget(QPushButton("浏览", clicked=self._on_browse_carrier))
         self._f_carrier_card.setVisible(False)
@@ -372,7 +408,7 @@ class MSecretWindow(QMainWindow):
         pg = QGroupBox("路径设置")
         pl = QVBoxLayout(pg); pl.setSpacing(4)
         sr = QHBoxLayout()
-        self._d_src = QLineEdit(); self._d_src.setPlaceholderText("源文件夹 (支持拖入)...")
+        self._d_src = DropLineEdit(folder_mode=True); self._d_src.setPlaceholderText("源文件夹 (支持拖入)...")
         sr.addWidget(self._d_src, 1)
         self._btn_src_folder = QPushButton("浏览", clicked=self._on_browse_src_folder)
         sr.addWidget(self._btn_src_folder)
@@ -380,7 +416,7 @@ class MSecretWindow(QMainWindow):
         self._btn_src_file.setVisible(False); sr.addWidget(self._btn_src_file)
         pl.addLayout(sr)
         dr = QHBoxLayout()
-        self._d_dst = QLineEdit(); self._d_dst.setPlaceholderText("输出文件夹...")
+        self._d_dst = DropLineEdit(folder_mode=True); self._d_dst.setPlaceholderText("输出文件夹...")
         dr.addWidget(self._d_dst, 1); dr.addWidget(QPushButton("浏览", clicked=self._on_browse_dst_folder))
         pl.addLayout(dr)
         layout.addWidget(pg)
@@ -418,6 +454,9 @@ class MSecretWindow(QMainWindow):
         r2.addWidget(self._d_dis)
         self._d_shred = QCheckBox("擦除原文件")
         r2.addWidget(self._d_shred)
+        self._d_integrity = QCheckBox("完整性校验")
+        self._d_integrity.setChecked(True)
+        r2.addWidget(self._d_integrity)
         r2.addStretch()
         sl.addLayout(r2)
         layout.addWidget(sec)
@@ -425,7 +464,7 @@ class MSecretWindow(QMainWindow):
         # 载体文件 (伪装需要时显示)
         self._d_carrier_card = QWidget()
         cr = QHBoxLayout(self._d_carrier_card); cr.setContentsMargins(0, 0, 0, 0)
-        self._d_carrier = QLineEdit(); self._d_carrier.setPlaceholderText("载体文件路径 (伪装需要)...")
+        self._d_carrier = DropLineEdit(); self._d_carrier.setPlaceholderText("载体文件路径 (伪装需要)...")
         cr.addWidget(self._d_carrier, 1)
         cr.addWidget(QPushButton("浏览", clicked=self._on_browse_folder_carrier))
         self._d_carrier_card.setVisible(False)
@@ -1175,10 +1214,10 @@ class MSecretWindow(QMainWindow):
         out = (carrier + sfx) if carrier else p + sfx
         try:
             if pwd_mode:
-                enc = crypto.encrypt_file_password_to_bytes(p, pw, max_att, compress=True)
+                enc = crypto.encrypt_file_password_to_bytes(p, pw, max_att, compress=True, integrity=self._f_integrity.isChecked())
             else:
                 if not self.public_key_pem: return QMessageBox.warning(self, "提示", "请先生成或加载公钥。")
-                enc = crypto.encrypt_file_rsa_to_bytes(p, self.public_key_pem, max_att, compress=True)
+                enc = crypto.encrypt_file_rsa_to_bytes(p, self.public_key_pem, max_att, compress=True, integrity=self._f_integrity.isChecked())
             if dk == "none": open(out, "wb").write(enc)
             else: m["embed"](enc, carrier, out)  # type: ignore[arg-type]
             self._log(f"[成功] 加密: {os.path.basename(p)} → {os.path.basename(out)} [{m['name']}]")
@@ -1331,6 +1370,7 @@ class MSecretWindow(QMainWindow):
         if cb: cb(2, 2)
 
     def _enc_multi(self, src, dst, pwd, pub_pem, max_att, dk, m, carrier, cb):
+        integrity = self._d_integrity.isChecked()
         sfx = m.get("suffix", ".mse") or ".dat"
         flist = []
         for root, _, files in os.walk(src):
@@ -1346,8 +1386,8 @@ class MSecretWindow(QMainWindow):
         def _task(idx, fp, out):
             os.makedirs(os.path.dirname(out), exist_ok=True)
             try:
-                enc = crypto.encrypt_file_password_to_bytes(fp, pwd, max_att, compress=True) if pwd \
-                      else crypto.encrypt_file_rsa_to_bytes(fp, pub_pem, max_att, compress=True)
+                enc = crypto.encrypt_file_password_to_bytes(fp, pwd, max_att, compress=True, integrity=integrity) if pwd \
+                      else crypto.encrypt_file_rsa_to_bytes(fp, pub_pem, max_att, compress=True, integrity=integrity)
                 if not isinstance(enc, bytes) or len(enc) == 0:
                     raise RuntimeError(f"加密结果异常: {type(enc)}")
                 if dk != "none" and m.get("embed"): m["embed"](enc, carrier, out)  # type: ignore[arg-type]

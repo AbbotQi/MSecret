@@ -6,6 +6,7 @@ RSA 模式: RSA-4096 + AES-256-GCM 混合加密
 V3 格式: 支持 Argon2id KDF + zlib 压缩 + 次数限制自毁
 """
 
+import hashlib
 import io
 import os
 import struct
@@ -31,7 +32,7 @@ except ImportError:
 
 # ---------- 常量 ----------
 MAGIC = b"MSCR"
-VERSION = 3  # V3: KDF + FLAGS 字段
+VERSION = 4  # V4: KDF + FLAGS + integrity hash
 
 MODE_PASSWORD = 0
 MODE_RSA = 1
@@ -41,6 +42,9 @@ KDF_ARGON2ID = 1
 
 FLAG_COMPRESSED = 0x01
 FLAG_CHUNKED = 0x02
+FLAG_INTEGRITY = 0x04
+
+_HASH_LEN = 32  # SHA-256
 
 CHUNK_SIZE = 1024 * 1024 * 1024  # 1 GiB per AES-GCM chunk
 
@@ -82,6 +86,7 @@ SHRED_PASSES = 3
 
 class MSecretError(Exception): pass
 class AttemptsExhaustedError(MSecretError): pass
+class IntegrityError(MSecretError): pass
 
 
 # ---------- KDF ----------
@@ -162,7 +167,7 @@ def _read_header(f) -> dict:
         raise MSecretError("不是有效的 MSecret 加密文件")
 
     version = struct.unpack("B", f.read(_VERSION_LEN))[0]
-    if version not in (1, 2, 3):
+    if version not in (1, 2, 3, 4):
         raise MSecretError(f"不支持的版本: {version}")
 
     mode = struct.unpack("B", f.read(_MODE_LEN))[0]
@@ -184,24 +189,25 @@ def _read_header(f) -> dict:
         remaining = struct.unpack("B", f.read(_REMAINING_LEN))[0]
 
     if flags & FLAG_CHUNKED:
-        # 分块模式: salt/nonce 在每块中单独存储
         return {"version": version, "mode": mode, "kdf": kdf, "flags": flags,
                 "max_attempts": max_attempts, "remaining": remaining,
-                "salt": b"", "nonce": b""}
+                "salt": b"", "nonce": b"", "hash_stored": b""}
     elif mode == MODE_PASSWORD:
         salt_len = SALT_SIZE if version >= 3 else SALT_SIZE_LEGACY
         salt = f.read(salt_len)
         nonce = f.read(NONCE_SIZE)
+        hash_stored = f.read(_HASH_LEN) if (flags & FLAG_INTEGRITY) else b""
         return {"version": version, "mode": mode, "kdf": kdf, "flags": flags,
                 "max_attempts": max_attempts, "remaining": remaining,
-                "salt": salt, "nonce": nonce}
+                "salt": salt, "nonce": nonce, "hash_stored": hash_stored}
     else:
         enc_key_len = struct.unpack(">H", f.read(2))[0]
         enc_aes_key = f.read(enc_key_len)
         nonce = f.read(NONCE_SIZE)
+        hash_stored = f.read(_HASH_LEN) if (flags & FLAG_INTEGRITY) else b""
         return {"version": version, "mode": mode, "kdf": kdf, "flags": flags,
                 "max_attempts": max_attempts, "remaining": remaining,
-                "enc_aes_key": enc_aes_key, "nonce": nonce}
+                "enc_aes_key": enc_aes_key, "nonce": nonce, "hash_stored": hash_stored}
 
 
 def _write_header(f, mode: int, max_attempts: int = 0,
@@ -259,7 +265,7 @@ def encrypt_file_password(
     input_path: str, output_path: str, password: str,
     max_attempts: int = 0, compress: bool = False,
 ) -> None:
-    data = encrypt_file_password_to_bytes(input_path, password, max_attempts, compress)
+    data = encrypt_file_password_to_bytes(input_path, password, max_attempts, compress, integrity=True)
     _write_file(output_path, data)
 
 
@@ -294,7 +300,7 @@ def encrypt_file_rsa(
     input_path: str, output_path: str, public_key_pem: bytes,
     max_attempts: int = 0, compress: bool = False,
 ) -> None:
-    data = encrypt_file_rsa_to_bytes(input_path, public_key_pem, max_attempts, compress)
+    data = encrypt_file_rsa_to_bytes(input_path, public_key_pem, max_attempts, compress, integrity=True)
     _write_file(output_path, data)
 
 
@@ -342,8 +348,9 @@ def decrypt_file_rsa(
 def encrypt_file_password_to_bytes(
     input_path: str, password: str,
     max_attempts: int = 0, compress: bool = False,
+    integrity: bool = True,
 ) -> bytes:
-    """密码加密，返回完整 V3 字节流。"""
+    """密码加密，返回完整 V4 字节流。"""
     file_size = os.path.getsize(input_path)
     if file_size > ENCRYPT_MAX:
         raise MSecretError(
@@ -351,7 +358,9 @@ def encrypt_file_password_to_bytes(
             f"请先将大文件拆分为小于 2 GiB 的片段后再加密。"
         )
     plaintext = _read_file(input_path)
-    flags = 0
+    # 完整性哈希 (压缩前)
+    plain_hash = hashlib.sha256(plaintext).digest() if integrity else b""
+    flags = FLAG_INTEGRITY if integrity else 0
     if compress and file_size <= COMPRESS_MAX:
         plaintext = _compress(plaintext)
         flags |= FLAG_COMPRESSED
@@ -365,6 +374,8 @@ def encrypt_file_password_to_bytes(
     _write_header(buf, MODE_PASSWORD, max_attempts, kdf, flags)
     buf.write(salt)
     buf.write(nonce)
+    if integrity:
+        buf.write(plain_hash)
     buf.write(ciphertext)
     return buf.getvalue()
 
@@ -372,8 +383,9 @@ def encrypt_file_password_to_bytes(
 def encrypt_file_rsa_to_bytes(
     input_path: str, public_key_pem: bytes,
     max_attempts: int = 0, compress: bool = False,
+    integrity: bool = True,
 ) -> bytes:
-    """RSA 公钥加密，返回完整 V3 字节流。"""
+    """RSA 公钥加密，返回完整 V4 字节流。"""
     if not public_key_pem:
         raise MSecretError("请先生成或加载 RSA 公钥")
     file_size = os.path.getsize(input_path)
@@ -383,7 +395,8 @@ def encrypt_file_rsa_to_bytes(
             f"请先将大文件拆分为小于 2 GiB 的片段后再加密。"
         )
     plaintext = _read_file(input_path)
-    flags = 0
+    plain_hash = hashlib.sha256(plaintext).digest() if integrity else b""
+    flags = FLAG_INTEGRITY if integrity else 0
     if compress and file_size <= COMPRESS_MAX:
         plaintext = _compress(plaintext)
         flags |= FLAG_COMPRESSED
@@ -396,10 +409,12 @@ def encrypt_file_rsa_to_bytes(
     nonce, ciphertext = _encrypt_data(plaintext, aes_key)
 
     buf = io.BytesIO()
-    _write_header(buf, MODE_RSA, max_attempts, KDF_PBKDF2, flags)  # RSA 不需要 KDF
+    _write_header(buf, MODE_RSA, max_attempts, KDF_PBKDF2, flags)
     buf.write(struct.pack(">H", len(enc_aes)))
     buf.write(enc_aes)
     buf.write(nonce)
+    if integrity:
+        buf.write(plain_hash)
     buf.write(ciphertext)
     return buf.getvalue()
 
@@ -420,6 +435,10 @@ def decrypt_bytes_password(data: bytes, password: str) -> bytes:
     if header.get("flags", 0) & FLAG_COMPRESSED:
         try: plaintext = _decompress(plaintext)
         except Exception: pass
+    # 完整性校验
+    if header.get("hash_stored"):
+        if hashlib.sha256(plaintext).digest() != header["hash_stored"]:
+            raise IntegrityError("完整性校验失败 — 文件数据可能已损坏或被篡改。")
     return plaintext
 
 
@@ -451,6 +470,9 @@ def decrypt_bytes_rsa(data: bytes, private_key_pem: bytes,
     if header.get("flags", 0) & FLAG_COMPRESSED:
         try: plaintext = _decompress(plaintext)
         except Exception: pass
+    if header.get("hash_stored"):
+        if hashlib.sha256(plaintext).digest() != header["hash_stored"]:
+            raise IntegrityError("完整性校验失败 — 文件数据可能已损坏或被篡改。")
     return plaintext
 
 
