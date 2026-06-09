@@ -1014,7 +1014,9 @@ class MSecretWindow(QMainWindow):
         self._st.showMessage(text)
         self._st.setStyleSheet(f"QStatusBar{{background:#2e2e42;color:{color};border-top:1px solid #45475a;font-weight:bold;}}")
         if color != "#cdd6f4":
-            QTimer.singleShot(2500, lambda: self._st.setStyleSheet(
+            # 成功(绿)停留2.5s，错误(红)停留4s以增强视觉提醒
+            timeout = 4000 if color == "#f38ba8" else 2500
+            QTimer.singleShot(timeout, lambda: self._st.setStyleSheet(
                 "QStatusBar{background:#2e2e42;color:#cdd6f4;border-top:1px solid #45475a;}"))
 
     def _cleanup_preview(self):
@@ -1220,9 +1222,9 @@ class MSecretWindow(QMainWindow):
                 enc = crypto.encrypt_file_rsa_to_bytes(p, self.public_key_pem, max_att, compress=True, integrity=self._f_integrity.isChecked())
             if dk == "none": open(out, "wb").write(enc)
             else: m["embed"](enc, carrier, out)  # type: ignore[arg-type]
+            # UX优化：成功时不弹窗，仅日志+状态栏反馈
             self._log(f"[成功] 加密: {os.path.basename(p)} → {os.path.basename(out)} [{m['name']}]")
             self._status("● 加密完成", "#a6e3a1")
-            QMessageBox.information(self, "完成", f"已加密:\n{out}\n伪装: {m['name']}")
             if self._f_shred.isChecked(): self._shred_original(p)
         except Exception as e:
             QMessageBox.critical(self, "错误", f"加密失败:\n{e}"); self._log(f"[错误] 加密失败: {e}")
@@ -1240,9 +1242,9 @@ class MSecretWindow(QMainWindow):
             else:
                 if not self.private_key_pem: return QMessageBox.warning(self, "提示", "请先生成或加载私钥。")
                 self._decrypt_file_to_path(p, out, False, None, self.private_key_pem)
+            # UX优化：成功时不弹窗，仅日志+状态栏反馈
             self._log(f"[成功] 解密: {os.path.basename(p)} → {os.path.basename(out)}")
             self._status("● 解密完成", "#a6e3a1")
-            QMessageBox.information(self, "完成", f"已解密:\n{out}")
         except crypto.AttemptsExhaustedError:
             self._log(f"[错误] 文件自毁: {p}"); self._status("● 文件已销毁", "#f38ba8")
             QMessageBox.critical(self, "文件已销毁", f"解密尝试次数已耗尽!\n\n{p}")
@@ -1250,26 +1252,66 @@ class MSecretWindow(QMainWindow):
             QMessageBox.critical(self, "错误", f"解密失败:\n{e}"); self._log(f"[错误] 解密失败: {e}")
 
     def _on_preview_file(self):
+        """异步预览单文件 — 避免主线程阻塞。"""
         p = self._f_path.text()
-        if not p: return QMessageBox.warning(self, "提示", "请先选择文件。")
+        if not p:
+            return QMessageBox.warning(self, "提示", "请先选择文件。")
         pwd_mode = self._f_mode_pwd.isChecked()
-        try:
-            enc = disguise.auto_detect(p)
-            if pwd_mode:
-                pw = self._f_pwd.text()
-                if not pw: return QMessageBox.warning(self, "提示", "请输入密码。")
-                pt = crypto.decrypt_bytes_password(enc, pw)
-            else:
-                if not self.private_key_pem: return QMessageBox.warning(self, "提示", "请先生成或加载私钥。")
-                pt = crypto.decrypt_bytes_rsa(enc, self.private_key_pem, self.private_key_password)
-            self._preview_open(pt, os.path.basename(p))
-            self._log(f"[成功] 预览: {os.path.basename(p)}"); self._status("● 预览就绪", "#a6e3a1")
-        except crypto.AttemptsExhaustedError:
-            self._log(f"[错误] 文件自毁: {p}"); self._status("● 文件已销毁", "#f38ba8")
-            QMessageBox.critical(self, "文件已销毁", f"解密尝试次数已耗尽!\n\n{p}")
-        except Exception as e:
-            self._log(f"[错误] 预览失败: {e}"); self._status("● 密钥不匹配", "#f38ba8")
-            QMessageBox.warning(self, "密钥不匹配", f"解密失败，密钥不匹配。\n\n{e}")
+
+        # ---- 主线程：提前读取所有 UI 控件值，绝不传入子线程 ----
+        if pwd_mode:
+            pw = self._f_pwd.text()
+            if not pw:
+                return QMessageBox.warning(self, "提示", "请输入密码。")
+        else:
+            if not self.private_key_pem:
+                return QMessageBox.warning(self, "提示", "请先生成或加载私钥。")
+
+        # 捕获非 UI 属性（Python 对象，线程安全）
+        priv_pem = self.private_key_pem
+        priv_pwd = self.private_key_password
+        fname = os.path.basename(p)
+
+        self._status("● 正在解密以供预览...", "#89b4fa")
+
+        # ---- 后台任务：耗时 I/O 与解密全部移入子线程 ----
+        def _task(cb):
+            try:
+                enc = disguise.auto_detect(p)
+                if pwd_mode:
+                    pt = crypto.decrypt_bytes_password(enc, pw)
+                else:
+                    pt = crypto.decrypt_bytes_rsa(enc, priv_pem, priv_pwd)  # type: ignore[arg-type]
+                cb(1, 1)
+                # 返回状态标记 + 数据，用于在主线程安全处理
+                return ("ok", pt, fname)
+            except crypto.AttemptsExhaustedError as e:
+                return ("exhausted", str(e), fname)
+
+        self._worker = WorkerThread(_task)
+        self._worker.finished.connect(self._on_preview_file_done)
+        self._worker.error_occurred.connect(self._on_preview_error)
+        self._worker.start()
+
+    def _on_preview_file_done(self, result):
+        """主线程：预览数据已就绪，写入临时目录并打开。"""
+        status, *args = result
+        if status == "ok":
+            pt, name = args
+            self._preview_open(pt, name)  # type: ignore[arg-type]
+            self._log(f"[成功] 预览: {name}")
+            self._status("● 预览就绪", "#a6e3a1")
+        elif status == "exhausted":
+            msg = args[0] if args else ""
+            self._log(f"[错误] 文件自毁: {msg}")
+            self._status("● 文件已销毁", "#f38ba8")
+            QMessageBox.critical(self, "文件已销毁", f"解密尝试次数已耗尽!\n\n{msg}")
+
+    def _on_preview_error(self, err: str):
+        """主线程：预览解密失败。"""
+        self._log(f"[错误] 预览失败: {err}")
+        self._status("● 密钥不匹配", "#f38ba8")
+        QMessageBox.warning(self, "密钥不匹配", f"解密失败，密钥不匹配。\n\n{err}")
 
     # ================================================================
     # 文件夹事件
@@ -1282,7 +1324,10 @@ class MSecretWindow(QMainWindow):
         self._btn_src_file.setVisible(checked)
 
     def _on_browse_src_file(self):
-        p, _ = QFileDialog.getOpenFileName(self, "选择加密文件", "", "MSecret (*.mse);;All (*.*)")
+        p, _ = QFileDialog.getOpenFileName(
+            self, "选择加密文件", "",
+            "加密文件 (*.mse *.txt *.zip *.png *.dat *.jpg *.pdf *.docx);;MSecret (*.mse);;所有文件 (*.*)")
+
         if p: self._d_src.setText(p)
 
     def _on_browse_src_folder(self):
@@ -1461,32 +1506,76 @@ class MSecretWindow(QMainWindow):
         return results
 
     def _on_preview_folder(self):
+        """异步预览打包加密的文件夹 — 避免主线程阻塞。"""
         src = self._d_src.text()
-        if not src: return QMessageBox.warning(self, "提示", "请选择源。")
-        pwd_mode = self._d_mode_pwd.isChecked(); single = self._d_pack_single.isChecked()
-        try:
-            if single:
-                if not os.path.isfile(src): return QMessageBox.warning(self, "提示", "打包模式下请选择加密文件。")
+        if not src:
+            return QMessageBox.warning(self, "提示", "请选择源。")
+        pwd_mode = self._d_mode_pwd.isChecked()
+        single = self._d_pack_single.isChecked()
+
+        if not single:
+            return QMessageBox.information(self, "提示", "逐文件模式请切换到「文件加解密」标签页预览单个文件。")
+
+        if not os.path.isfile(src):
+            return QMessageBox.warning(self, "提示", "打包模式下请选择加密文件。")
+
+        # ---- 主线程：提前读取所有 UI 控件值 ----
+        if pwd_mode:
+            pw = self._d_pwd.text()
+            if not pw:
+                return QMessageBox.warning(self, "提示", "请输入密码。")
+        else:
+            if not self.private_key_pem:
+                return QMessageBox.warning(self, "提示", "请先生成或加载私钥。")
+
+        # 捕获非 UI 属性（Python 对象，线程安全）
+        priv_pem = self.private_key_pem
+        priv_pwd = self.private_key_password
+        preview_dir = self._preview_dir
+        src_basename = os.path.basename(src)
+        is_nt = (os.name == "nt")
+
+        self._status("● 正在解密以供预览...", "#89b4fa")
+
+        # ---- 后台任务：耗时 I/O、解密、解包全部移入子线程 ----
+        def _task(cb):
+            try:
                 enc = disguise.auto_detect(src)
-                pt = crypto.decrypt_bytes_password(enc, self._d_pwd.text()) if pwd_mode \
-                     else crypto.decrypt_bytes_rsa(enc, self.private_key_pem, self.private_key_password)  # type: ignore[arg-type]
-                base = os.path.splitext(os.path.basename(src))[0]
-                ed = os.path.join(self._preview_dir, base)
+                if pwd_mode:
+                    pt = crypto.decrypt_bytes_password(enc, pw)
+                else:
+                    pt = crypto.decrypt_bytes_rsa(enc, priv_pem, priv_pwd)  # type: ignore[arg-type]
+                cb(1, 2)
+                base = os.path.splitext(src_basename)[0]
+                ed = os.path.join(preview_dir, base)
                 os.makedirs(ed, exist_ok=True)
                 crypto._untar_to_folder(pt, ed)  # type: ignore[attr-defined]
-                if os.name == "nt":
-                    subprocess.Popen(["explorer", ed], shell=True)
-                else:
-                    QDesktopServices.openUrl(QUrl.fromLocalFile(ed))
-                self._log(f"[成功] 预览文件夹: {os.path.basename(src)}"); self._status("● 预览就绪", "#a6e3a1")
+                cb(2, 2)
+                return ("ok", ed, src_basename)
+            except crypto.AttemptsExhaustedError as e:
+                return ("exhausted", str(e), src_basename)
+
+        self._worker = WorkerThread(_task)
+        self._worker.finished.connect(self._on_preview_folder_done)
+        self._worker.error_occurred.connect(self._on_preview_error)
+        self._worker.start()
+
+    def _on_preview_folder_done(self, result):
+        """主线程：预览已解包，打开系统资源管理器。"""
+        status, *args = result
+        if status == "ok":
+            ed, name = args
+            if os.name == "nt":
+                subprocess.Popen(["explorer", ed], shell=True)
             else:
-                QMessageBox.information(self, "提示", "逐文件模式请切换到「文件加解密」标签页预览单个文件。")
-        except crypto.AttemptsExhaustedError:
-            self._log(f"[错误] 文件自毁: {src}"); self._status("● 文件已销毁", "#f38ba8")
-            QMessageBox.critical(self, "文件已销毁", f"解密尝试次数已耗尽!\n\n{src}")
-        except Exception as e:
-            self._log(f"[错误] 预览失败: {e}"); self._status("● 密钥不匹配", "#f38ba8")
-            QMessageBox.warning(self, "密钥不匹配", f"解密失败，密钥不匹配。\n\n{e}")
+                QDesktopServices.openUrl(QUrl.fromLocalFile(ed))
+            self._log(f"[成功] 预览文件夹: {name}")
+            self._status("● 预览就绪", "#a6e3a1")
+        elif status == "exhausted":
+            msg = args[0] if args else ""
+            self._log(f"[错误] 文件自毁: {msg}")
+            self._status("● 文件已销毁", "#f38ba8")
+            QMessageBox.critical(self, "文件已销毁", f"解密尝试次数已耗尽!\n\n{msg}")
 
     def _run_task(self, task_fn, action: str):
         self._status(f"● 正在{action}...", "#89b4fa")
@@ -1507,20 +1596,27 @@ class MSecretWindow(QMainWindow):
         self._d_prog.setVisible(False); self._d_prog.setValue(0); self._d_prog_lbl.setText("")
         if isinstance(results, list):
             ok = sum(1 for _, d in results if not str(d).startswith("["))
+            fail = len(results) - ok
             if self._pending_folder_shred and ok == len(results):
                 shutil.rmtree(self._pending_folder_shred, ignore_errors=True)
                 self._log(f"源文件夹已删除: {self._pending_folder_shred}")
                 self._pending_folder_shred = None
-            self._log(f"[成功] {action}完成: {ok} 成功, {len(results)-ok} 失败")
+            self._log(f"[成功] {action}完成: {ok} 成功, {fail} 失败")
             self._status(f"● {action}完成", "#a6e3a1")
-            QMessageBox.information(self, "完成", f"{action}完成:\n{ok} 成功, {len(results)-ok} 失败")
+            # UX优化：全部成功静默完成；有失败时才弹窗提醒用户
+            if fail > 0:
+                if fail == len(results):
+                    QMessageBox.critical(self, "操作失败", f"{action}全部失败:\n{fail} 个文件处理出错。")
+                else:
+                    QMessageBox.warning(self, "部分失败", f"{action}完成:\n{ok} 成功, {fail} 失败\n请检查日志了解详情。")
         else:
+            # 单文件打包任务：成功静默
             if self._pending_folder_shred:
                 shutil.rmtree(self._pending_folder_shred, ignore_errors=True)
                 self._log(f"源文件夹已删除: {self._pending_folder_shred}")
                 self._pending_folder_shred = None
-            self._log(f"[成功] {action}完成。"); self._status(f"● {action}完成", "#a6e3a1")
-            QMessageBox.information(self, "完成", f"{action}完成。")
+            self._log(f"[成功] {action}完成。")
+            self._status(f"● {action}完成", "#a6e3a1")
 
 
 # ---------- 入口 ----------

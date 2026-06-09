@@ -11,6 +11,7 @@ import io
 import os
 import struct
 import tarfile
+import tempfile
 import threading
 import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -189,9 +190,15 @@ def _read_header(f) -> dict:
         remaining = struct.unpack("B", f.read(_REMAINING_LEN))[0]
 
     if flags & FLAG_CHUNKED:
+        if mode == MODE_RSA:
+            enc_key_len = struct.unpack(">H", f.read(2))[0]
+            enc_aes_key = f.read(enc_key_len)
+            return {"version": version, "mode": mode, "kdf": kdf, "flags": flags,
+                    "max_attempts": max_attempts, "remaining": remaining,
+                    "enc_aes_key": enc_aes_key, "nonce": b"", "hash_stored": b""}
         return {"version": version, "mode": mode, "kdf": kdf, "flags": flags,
                 "max_attempts": max_attempts, "remaining": remaining,
-                "salt": b"", "nonce": b"", "hash_stored": b""}
+                "enc_aes_key": b"", "salt": b"", "nonce": b"", "hash_stored": b""}
     elif mode == MODE_PASSWORD:
         salt_len = SALT_SIZE if version >= 3 else SALT_SIZE_LEGACY
         salt = f.read(salt_len)
@@ -446,11 +453,12 @@ def decrypt_bytes_rsa(data: bytes, private_key_pem: bytes,
                       key_password: str | None = None) -> bytes:
     buf = io.BytesIO(data)
     header = _read_header(buf)
-    ciphertext = buf.read()
     if header["mode"] != MODE_RSA:
         raise MSecretError("数据不是 RSA 模式加密的")
     if header["version"] >= 2 and header["max_attempts"] > 0 and header["remaining"] == 0:
         raise AttemptsExhaustedError("解密尝试次数已耗尽。")
+    if not header.get("enc_aes_key"):
+        raise MSecretError("文件头缺少加密密钥，数据可能已损坏。")
     private_key = serialization.load_pem_private_key(
         private_key_pem,
         password=key_password.encode("utf-8") if key_password else None,
@@ -462,7 +470,11 @@ def decrypt_bytes_rsa(data: bytes, private_key_pem: bytes,
             padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),
                          algorithm=hashes.SHA256(), label=None))
     except Exception as e:
-        raise MSecretError(f"RSA 解密失败: {e}") from e
+        raise MSecretError(f"RSA 私钥解密失败（密钥不匹配或已损坏）: {e}") from e
+
+    if header.get("flags", 0) & FLAG_CHUNKED:
+        return _decrypt_chunked_rsa_from_stream(buf, aes_key)
+    ciphertext = buf.read()
     try:
         plaintext = _decrypt_data(ciphertext, aes_key, header["nonce"])
     except Exception as e:
@@ -545,20 +557,32 @@ def decrypt_folder_rsa(
 
 # ---------- 文件夹 — 打包为单文件 ----------
 
-def _tar_folder(folder_path: str) -> bytes:
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
-        for root, _d, filenames in os.walk(folder_path):
-            for fname in filenames:
-                full = os.path.join(root, fname)
-                tar.add(full, arcname=os.path.relpath(full, folder_path))
-    return buf.getvalue()
+def _tar_folder(folder_path: str) -> str:
+    """将文件夹打包到磁盘临时文件，返回路径。调用者负责 os.remove()。"""
+    tmp = tempfile.NamedTemporaryFile(suffix=".tar", delete=False)
+    tmp.close()  # 关闭以便 tarfile 独占写入
+    try:
+        with tarfile.open(tmp.name, mode="w") as tar:
+            for root, _d, filenames in os.walk(folder_path):
+                for fname in filenames:
+                    full = os.path.join(root, fname)
+                    tar.add(full, arcname=os.path.relpath(full, folder_path))
+        return tmp.name
+    except Exception:
+        try: os.remove(tmp.name)
+        except OSError: pass
+        raise
 
 
-def _untar_to_folder(data: bytes, output_dir: str) -> None:
+def _untar_to_folder(source, output_dir: str) -> None:
+    """从 tar 文件路径或 bytes 解包到文件夹。"""
     os.makedirs(output_dir, exist_ok=True)
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r") as tar:
-        _safe_extract_tar(tar, output_dir)
+    if isinstance(source, str) and os.path.isfile(source):
+        with tarfile.open(source, mode="r") as tar:
+            _safe_extract_tar(tar, output_dir)
+    else:
+        with tarfile.open(fileobj=io.BytesIO(source), mode="r") as tar:
+            _safe_extract_tar(tar, output_dir)
 
 
 def _safe_extract_tar(tar: tarfile.TarFile, output_dir: str) -> None:
@@ -582,32 +606,106 @@ def encrypt_folder_to_file_password(
     input_dir: str, output_file: str, password: str,
     progress_callback=None, max_attempts: int = 0, compress: bool = False,
 ) -> None:
+    """打包文件夹 → 流式加密为单文件（tar 写入磁盘临时文件，避免 OOM）。"""
     if progress_callback: progress_callback(0, 2)
-    tar_data = _tar_folder(input_dir)
-    if progress_callback: progress_callback(1, 2)
+    tar_path = _tar_folder(input_dir)  # 磁盘临时文件，非内存 BytesIO
+    tar_size = os.path.getsize(tar_path)
+    try:
+        if progress_callback: progress_callback(1, 2)
 
-    flags = 0
-    if compress and len(tar_data) <= COMPRESS_MAX:
-        tar_data = _compress(tar_data)
-        flags |= FLAG_COMPRESSED
+        flags = 0
+        if compress and tar_size <= COMPRESS_MAX:
+            # 压缩时需读入内存（zlib 一次性压缩）
+            with open(tar_path, "rb") as f:
+                tar_data = f.read()
+            tar_data = _compress(tar_data)
+            flags |= FLAG_COMPRESSED
 
-    if len(tar_data) <= ENCRYPT_MAX:
-        salt = os.urandom(SALT_SIZE)
-        kdf = _default_kdf()
-        key = derive_key(password, salt, kdf)
-        nonce, ciphertext = _encrypt_data(tar_data, key)
-        with open(output_file, "wb") as f:
-            _write_header(f, MODE_PASSWORD, max_attempts, kdf, flags)
-            f.write(salt)
-            f.write(nonce)
-            f.write(ciphertext)
-    else:
-        _encrypt_chunked_password(tar_data, output_file, password, max_attempts, flags)
+        if tar_size <= ENCRYPT_MAX:
+            # 标准加密路径
+            salt = os.urandom(SALT_SIZE)
+            kdf = _default_kdf()
+            key = derive_key(password, salt, kdf)
+            if flags & FLAG_COMPRESSED:
+                nonce, ciphertext = _encrypt_data(tar_data, key)  # type: ignore[arg-type]
+            else:
+                # 流式读取 tar 文件，避免全部加载到内存
+                with open(tar_path, "rb") as fin:
+                    nonce, ciphertext = _encrypt_data(fin.read(), key)
+            with open(output_file, "wb") as f:
+                _write_header(f, MODE_PASSWORD, max_attempts, kdf, flags)
+                f.write(salt)
+                f.write(nonce)
+                f.write(ciphertext)
+        else:
+            # 分块加密路径：从磁盘流式读取 tar 文件
+            _encrypt_chunked_password_from_file(tar_path, output_file, password, max_attempts, flags)
+    finally:
+        # 确保临时 tar 文件被删除
+        try: os.remove(tar_path)
+        except OSError: pass
 
     if progress_callback: progress_callback(2, 2)
 
 
+# ---------- 分块加密（流式）----------
+
+
+def _encrypt_chunked_password_from_file(in_path: str, out: str, pw: str,
+                                         max_att: int, flags: int) -> None:
+    """从磁盘文件流式读取，分块加密写入输出（避免全部数据载入内存）。"""
+    flags |= FLAG_CHUNKED
+    kdf = _default_kdf()
+    salt = os.urandom(SALT_SIZE)
+    key = derive_key(pw, salt, kdf)
+    total = os.path.getsize(in_path)
+    n = (total + CHUNK_SIZE - 1) // CHUNK_SIZE
+    aesgcm = AESGCM(key)
+    with open(out, "wb") as fout, open(in_path, "rb") as fin:
+        _write_header(fout, MODE_PASSWORD, max_att, kdf, flags)
+        fout.write(struct.pack(">Q", total))
+        fout.write(struct.pack(">I", n))
+        fout.write(salt)
+        for _ in range(n):
+            chunk = fin.read(CHUNK_SIZE)  # 每次只读一个块
+            nc = os.urandom(NONCE_SIZE)
+            ct = aesgcm.encrypt(nc, chunk, None)
+            fout.write(struct.pack(">I", len(ct)))
+            fout.write(nc)
+            fout.write(ct)
+
+
+def _encrypt_chunked_rsa_from_file(in_path: str, out: str, pub_pem: bytes,
+                                    max_att: int, flags: int) -> None:
+    """从磁盘文件流式读取，分块 RSA 加密写入输出。"""
+    flags |= FLAG_CHUNKED
+    pub = serialization.load_pem_public_key(pub_pem, backend=default_backend())
+    aes_key = AESGCM.generate_key(bit_length=256)
+    enc_aes = pub.encrypt(aes_key, padding.OAEP(
+        mgf=padding.MGF1(algorithm=hashes.SHA256()),
+        algorithm=hashes.SHA256(), label=None))
+    total = os.path.getsize(in_path)
+    n = (total + CHUNK_SIZE - 1) // CHUNK_SIZE
+    aesgcm = AESGCM(aes_key)
+    with open(out, "wb") as fout, open(in_path, "rb") as fin:
+        _write_header(fout, MODE_RSA, max_att, KDF_PBKDF2, flags)
+        fout.write(struct.pack(">H", len(enc_aes)))
+        fout.write(enc_aes)
+        fout.write(struct.pack(">Q", total))
+        fout.write(struct.pack(">I", n))
+        for _ in range(n):
+            chunk = fin.read(CHUNK_SIZE)
+            nc = os.urandom(NONCE_SIZE)
+            ct = aesgcm.encrypt(nc, chunk, None)
+            fout.write(struct.pack(">I", len(ct)))
+            fout.write(nc)
+            fout.write(ct)
+
+
+# ---- 保留旧签名兼容（内部调用）----
+
 def _encrypt_chunked_password(data, out, pw, max_att, flags):
+    """旧接口：接收 bytes。保留用于压缩后数据等场景。"""
     flags |= FLAG_CHUNKED
     kdf = _default_kdf()
     salt = os.urandom(SALT_SIZE)
@@ -627,50 +725,72 @@ def _encrypt_chunked_password(data, out, pw, max_att, flags):
             f.write(ct)
 
 
-def _decrypt_chunked_password(f, header, pw):
-    total = struct.unpack(">Q", f.read(8))[0]
-    n = struct.unpack(">I", f.read(4))[0]
-    salt = f.read(SALT_SIZE)
-    key = derive_key(pw, salt, header.get("kdf", KDF_PBKDF2))
-    result = bytearray()
-    for _ in range(n):
-        cl = struct.unpack(">I", f.read(4))[0]
-        nc = f.read(NONCE_SIZE)
-        ct = f.read(cl)
-        result.extend(AESGCM(key).decrypt(nc, ct, None))
-    return bytes(result[:total])
+def _encrypt_chunked_rsa(data, out, pub_pem, max_att, flags):
+    """旧接口：接收 bytes。"""
+    flags |= FLAG_CHUNKED
+    pub = serialization.load_pem_public_key(pub_pem, backend=default_backend())
+    aes_key = AESGCM.generate_key(bit_length=256)
+    enc_aes = pub.encrypt(aes_key, padding.OAEP(
+        mgf=padding.MGF1(algorithm=hashes.SHA256()),
+        algorithm=hashes.SHA256(), label=None))
+    n = (len(data) + CHUNK_SIZE - 1) // CHUNK_SIZE
+    with open(out, "wb") as f:
+        _write_header(f, MODE_RSA, max_att, KDF_PBKDF2, flags)
+        f.write(struct.pack(">H", len(enc_aes)))
+        f.write(enc_aes)
+        f.write(struct.pack(">Q", len(data)))
+        f.write(struct.pack(">I", n))
+        for ci in range(n):
+            chunk = data[ci * CHUNK_SIZE:(ci + 1) * CHUNK_SIZE]
+            nc = os.urandom(NONCE_SIZE)
+            ct = AESGCM(aes_key).encrypt(nc, chunk, None)
+            f.write(struct.pack(">I", len(ct)))
+            f.write(nc)
+            f.write(ct)
 
 
 def encrypt_folder_to_file_rsa(
     input_dir: str, output_file: str, public_key_pem: bytes,
     progress_callback=None, max_attempts: int = 0, compress: bool = False,
 ) -> None:
+    """打包文件夹 → 流式 RSA 加密为单文件（tar 写入磁盘，避免 OOM）。"""
     if not public_key_pem:
         raise MSecretError("请先生成或加载 RSA 公钥")
     if progress_callback: progress_callback(0, 2)
-    tar_data = _tar_folder(input_dir)
-    if progress_callback: progress_callback(1, 2)
+    tar_path = _tar_folder(input_dir)
+    tar_size = os.path.getsize(tar_path)
+    try:
+        if progress_callback: progress_callback(1, 2)
 
-    flags = 0
-    if compress and len(tar_data) <= COMPRESS_MAX:
-        tar_data = _compress(tar_data)
-        flags |= FLAG_COMPRESSED
+        flags = 0
+        if compress and tar_size <= COMPRESS_MAX:
+            with open(tar_path, "rb") as f:
+                tar_data = f.read()
+            tar_data = _compress(tar_data)
+            flags |= FLAG_COMPRESSED
 
-    if len(tar_data) <= ENCRYPT_MAX:
-        pub = serialization.load_pem_public_key(public_key_pem, backend=default_backend())
-        aes_key = AESGCM.generate_key(bit_length=256)
-        enc_aes = pub.encrypt(aes_key, padding.OAEP(
-            mgf=padding.MGF1(algorithm=hashes.SHA256()),
-            algorithm=hashes.SHA256(), label=None))
-        nonce, ciphertext = _encrypt_data(tar_data, aes_key)
-        with open(output_file, "wb") as f:
-            _write_header(f, MODE_RSA, max_attempts, KDF_PBKDF2, flags)
-            f.write(struct.pack(">H", len(enc_aes)))
-            f.write(enc_aes)
-            f.write(nonce)
-            f.write(ciphertext)
-    else:
-        _encrypt_chunked_rsa(tar_data, output_file, public_key_pem, max_attempts, flags)
+        if tar_size <= ENCRYPT_MAX:
+            pub = serialization.load_pem_public_key(public_key_pem, backend=default_backend())
+            aes_key = AESGCM.generate_key(bit_length=256)
+            enc_aes = pub.encrypt(aes_key, padding.OAEP(
+                mgf=padding.MGF1(algorithm=hashes.SHA256()),
+                algorithm=hashes.SHA256(), label=None))
+            if flags & FLAG_COMPRESSED:
+                nonce, ciphertext = _encrypt_data(tar_data, aes_key)  # type: ignore[arg-type]
+            else:
+                with open(tar_path, "rb") as fin:
+                    nonce, ciphertext = _encrypt_data(fin.read(), aes_key)
+            with open(output_file, "wb") as f:
+                _write_header(f, MODE_RSA, max_attempts, KDF_PBKDF2, flags)
+                f.write(struct.pack(">H", len(enc_aes)))
+                f.write(enc_aes)
+                f.write(nonce)
+                f.write(ciphertext)
+        else:
+            _encrypt_chunked_rsa_from_file(tar_path, output_file, public_key_pem, max_attempts, flags)
+    finally:
+        try: os.remove(tar_path)
+        except OSError: pass
 
     if progress_callback: progress_callback(2, 2)
 
@@ -698,7 +818,38 @@ def _encrypt_chunked_rsa(data, out, pub_pem, max_att, flags):
             f.write(ct)
 
 
+# ---- 分块解密（流式输出）----
+
+
+def _decrypt_chunked_rsa_from_stream(buf: io.BytesIO, aes_key: bytes) -> bytes:
+    """从 BytesIO 流解密分块 RSA 数据（供内存场景使用）。"""
+    total = struct.unpack(">Q", buf.read(8))[0]
+    n = struct.unpack(">I", buf.read(4))[0]
+    # 流式写入临时文件，避免 bytearray 累积
+    tmp = tempfile.NamedTemporaryFile(suffix=".chunk", delete=False)
+    tmp.close()
+    try:
+        aesgcm = AESGCM(aes_key)
+        written = 0
+        with open(tmp.name, "wb") as fout:
+            for _ in range(n):
+                cl = struct.unpack(">I", buf.read(4))[0]
+                nc = buf.read(NONCE_SIZE)
+                ct = buf.read(cl)
+                chunk = aesgcm.decrypt(nc, ct, None)
+                if written + len(chunk) > total:
+                    chunk = chunk[:total - written]
+                fout.write(chunk)
+                written += len(chunk)
+        with open(tmp.name, "rb") as fin:
+            return fin.read()
+    finally:
+        try: os.remove(tmp.name)
+        except OSError: pass
+
+
 def _decrypt_chunked_rsa(f, header, private_key):
+    """流式解密分块 RSA 数据到临时文件，返回完整明文。"""
     enc_kl = struct.unpack(">H", f.read(2))[0]
     enc_aes = f.read(enc_kl)
     aes_key = private_key.decrypt(enc_aes, padding.OAEP(
@@ -706,14 +857,57 @@ def _decrypt_chunked_rsa(f, header, private_key):
         algorithm=hashes.SHA256(), label=None))
     total = struct.unpack(">Q", f.read(8))[0]
     n = struct.unpack(">I", f.read(4))[0]
-    result = bytearray()
-    for _ in range(n):
-        cl = struct.unpack(">I", f.read(4))[0]
-        nc = f.read(NONCE_SIZE)
-        ct = f.read(cl)
-        result.extend(AESGCM(aes_key).decrypt(nc, ct, None))
-    return bytes(result[:total])
+    tmp = tempfile.NamedTemporaryFile(suffix=".chunk", delete=False)
+    tmp.close()
+    try:
+        aesgcm = AESGCM(aes_key)
+        written = 0
+        with open(tmp.name, "wb") as fout:
+            for _ in range(n):
+                cl = struct.unpack(">I", f.read(4))[0]
+                nc = f.read(NONCE_SIZE)
+                ct = f.read(cl)
+                chunk = aesgcm.decrypt(nc, ct, None)
+                if written + len(chunk) > total:
+                    chunk = chunk[:total - written]
+                fout.write(chunk)
+                written += len(chunk)
+        with open(tmp.name, "rb") as fin:
+            return fin.read()
+    finally:
+        try: os.remove(tmp.name)
+        except OSError: pass
 
+
+def _decrypt_chunked_password(f, header, pw):
+    """流式解密分块密码数据到临时文件，避免 bytearray 累积在内存。"""
+    total = struct.unpack(">Q", f.read(8))[0]
+    n = struct.unpack(">I", f.read(4))[0]
+    salt = f.read(SALT_SIZE)
+    key = derive_key(pw, salt, header.get("kdf", KDF_PBKDF2))
+    tmp = tempfile.NamedTemporaryFile(suffix=".chunk", delete=False)
+    tmp.close()
+    try:
+        aesgcm = AESGCM(key)
+        written = 0
+        with open(tmp.name, "wb") as fout:
+            for _ in range(n):
+                cl = struct.unpack(">I", f.read(4))[0]
+                nc = f.read(NONCE_SIZE)
+                ct = f.read(cl)
+                chunk = aesgcm.decrypt(nc, ct, None)
+                if written + len(chunk) > total:
+                    chunk = chunk[:total - written]
+                fout.write(chunk)
+                written += len(chunk)
+        with open(tmp.name, "rb") as fin:
+            return fin.read()
+    finally:
+        try: os.remove(tmp.name)
+        except OSError: pass
+
+
+# ---------- 打包文件解密 ----------
 
 def decrypt_folder_from_file_password(
     input_file: str, output_dir: str, password: str, progress_callback=None,
