@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QTabWidget, QVBoxLayout, QWidget,
 )
 
-from msecret import crypto, disguise, key_manager
+from msecret import __version__, crypto, disguise, key_manager
 
 # ---------- QSS ----------
 
@@ -227,6 +227,8 @@ class MSecretWindow(QMainWindow):
         bl = QHBoxLayout(banner); bl.setContentsMargins(16, 0, 16, 0)
         bl.addWidget(QLabel("MSecret", objectName="titleLabel"))
         bl.addWidget(QLabel("文件与文件夹加解密工具", objectName="subtitleLabel"))
+        bl.addSpacing(12)
+        bl.addWidget(QLabel(f"v{__version__}", objectName="subtitleLabel"))
         bl.addStretch()
         tl.addWidget(banner)
 
