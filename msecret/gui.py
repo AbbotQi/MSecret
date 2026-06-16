@@ -1201,6 +1201,7 @@ class MSecretWindow(QMainWindow):
         if path: self._f_carrier.setText(path)
 
     def _on_encrypt_file(self):
+        """异步加密单文件：耗时 I/O 移入 WorkerThread，避免 UI 冻结。"""
         p = self._f_path.text()
         if not p: return QMessageBox.warning(self, "提示", "请先选择文件。")
         pwd_mode = self._f_mode_pwd.isChecked(); max_att = self._f_att.value()
@@ -1211,25 +1212,49 @@ class MSecretWindow(QMainWindow):
         if m.get("needs_carrier") and not carrier:
             return QMessageBox.warning(self, "提示", "该伪装方式需要载体文件。")
 
+        # 主线程读取所有 UI 值
         if pwd_mode:
             ok, pw = self._check_pwds(self._f_pwd.text(), self._f_pwd2.text())
             if not ok: return
+            pub_pem = None
+        else:
+            if not self.public_key_pem:
+                return QMessageBox.warning(self, "提示", "请先生成或加载公钥。")
+            pw = ""
+            pub_pem = self.public_key_pem
 
         out = (carrier + sfx) if carrier else p + sfx
-        try:
+        integrity = self._f_integrity.isChecked()
+        shred = self._f_shred.isChecked()
+        m_name = m["name"]; embed = m.get("embed")
+
+        self._status("● 正在加密...", "#89b4fa")
+
+        def _task(cb):
             if pwd_mode:
-                enc = crypto.encrypt_file_password_to_bytes(p, pw, max_att, compress=True, integrity=self._f_integrity.isChecked())
+                enc = crypto.encrypt_file_password_to_bytes(p, pw, max_att, compress=True, integrity=integrity)
             else:
-                if not self.public_key_pem: return QMessageBox.warning(self, "提示", "请先生成或加载公钥。")
-                enc = crypto.encrypt_file_rsa_to_bytes(p, self.public_key_pem, max_att, compress=True, integrity=self._f_integrity.isChecked())
-            if dk == "none": open(out, "wb").write(enc)
-            else: m["embed"](enc, carrier, out)  # type: ignore[arg-type]
-            # UX优化：成功时不弹窗，仅日志+状态栏反馈
-            self._log(f"[成功] 加密: {os.path.basename(p)} → {os.path.basename(out)} [{m['name']}]")
-            self._status("● 加密完成", "#a6e3a1")
-            if self._f_shred.isChecked(): self._shred_original(p)
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"加密失败:\n{e}"); self._log(f"[错误] 加密失败: {e}")
+                enc = crypto.encrypt_file_rsa_to_bytes(p, pub_pem, max_att, compress=True, integrity=integrity)
+            if dk == "none":
+                open(out, "wb").write(enc)
+            else:
+                embed(enc, carrier, out)  # type: ignore[arg-type]
+            cb(1, 1)
+            return (p, out, m_name, shred)
+
+        self._worker = WorkerThread(_task)
+        self._worker.finished.connect(self._on_encrypt_file_done)
+        self._worker.error_occurred.connect(lambda e: (
+            QMessageBox.critical(self, "错误", f"加密失败:\n{e}"),
+            self._log(f"[错误] 加密失败: {e}"),
+            self._status("● 加密失败", "#f38ba8")))
+        self._worker.start()
+
+    def _on_encrypt_file_done(self, result):
+        p, out, m_name, shred = result
+        self._log(f"[成功] 加密: {os.path.basename(p)} → {os.path.basename(out)} [{m_name}]")
+        self._status("● 加密完成", "#a6e3a1")
+        if shred: self._shred_original(p)
 
     def _on_decrypt_file(self):
         p = self._f_path.text()

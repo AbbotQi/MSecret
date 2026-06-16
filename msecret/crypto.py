@@ -765,9 +765,12 @@ def encrypt_folder_to_file_password(
 
     全程明文不落地磁盘，零临时文件。
     """
-    if progress_callback: progress_callback(0, 2)
+    # 预统计文件数用于进度报告
+    file_list = list(_walk_folder(input_dir))
+    total_files = len(file_list)
+    if progress_callback: progress_callback(0, total_files + 2)  # +2 for setup/finalize
 
-    flags = FLAG_CHUNKED  # 统一使用分块格式
+    flags = FLAG_CHUNKED
     if compress:
         flags |= FLAG_COMPRESSED
     salt = os.urandom(SALT_SIZE)
@@ -775,31 +778,29 @@ def encrypt_folder_to_file_password(
     key = derive_key(password, salt, kdf)
 
     with open(output_file, "wb") as fout:
-        # 1. 写入 V4 头部
         _write_header(fout, MODE_PASSWORD, max_attempts, kdf, flags)
-        # 2. 写入占位符 + salt（分块格式: TOTAL(8) + N(4) + SALT(32)）
-        placeholder_off = fout.tell()            # 记录占位符起始位置
-        fout.write(struct.pack(">Q", 0))         # total 占位
-        fout.write(struct.pack(">I", 0))         # n 占位
-        fout.write(salt)                          # salt 紧随其后
+        placeholder_off = fout.tell()
+        fout.write(struct.pack(">Q", 0))
+        fout.write(struct.pack(">I", 0))
+        fout.write(salt)
 
-        # 3. 创建流式加密器作为 tarfile 的 sink
+        if progress_callback: progress_callback(1, total_files + 2)
+
         enc = _StreamingEncryptor(fout, key, compress)
-
-        # 4. 流式 tar 打包 → 加密器拦截 → 直接写块到 fout
+        done = 0
         with tarfile.open(fileobj=enc, mode="w|") as tar:
-            for full, arcname in _walk_folder(input_dir):
+            for full, arcname in file_list:
                 tar.add(full, arcname=arcname)
+                done += 1
+                if progress_callback:
+                    progress_callback(done + 1, total_files + 2)
 
-        # 5. 冲刷残留数据，获取真实字节数和块数
         total, n = enc.close()
+        if progress_callback: progress_callback(total_files + 2, total_files + 2)
 
-        # 6. 回填头部占位符（salt 已正确写入，无需改动）
         fout.seek(placeholder_off)
         fout.write(struct.pack(">Q", total))
         fout.write(struct.pack(">I", n))
-
-    if progress_callback: progress_callback(2, 2)
 
 
 def encrypt_folder_to_file_rsa(
@@ -812,13 +813,15 @@ def encrypt_folder_to_file_rsa(
     """
     if not public_key_pem:
         raise MSecretError("请先生成或加载 RSA 公钥")
-    if progress_callback: progress_callback(0, 2)
+
+    file_list = list(_walk_folder(input_dir))
+    total_files = len(file_list)
+    if progress_callback: progress_callback(0, total_files + 2)
 
     flags = FLAG_CHUNKED
     if compress:
         flags |= FLAG_COMPRESSED
 
-    # 生成 AES 会话密钥 + RSA 加密
     pub = serialization.load_pem_public_key(public_key_pem, backend=default_backend())
     aes_key = AESGCM.generate_key(bit_length=256)
     enc_aes = pub.encrypt(aes_key, padding.OAEP(
@@ -826,29 +829,30 @@ def encrypt_folder_to_file_rsa(
         algorithm=hashes.SHA256(), label=None))
 
     with open(output_file, "wb") as fout:
-        # 1. 写入 V4 头部 + RSA 加密的 AES 密钥
         _write_header(fout, MODE_RSA, max_attempts, KDF_PBKDF2, flags)
         fout.write(struct.pack(">H", len(enc_aes)))
         fout.write(enc_aes)
-        # 2. 写入占位符
         placeholder_off = fout.tell()
         fout.write(struct.pack(">Q", 0))
         fout.write(struct.pack(">I", 0))
 
-        # 3. 流式加密管道
+        if progress_callback: progress_callback(1, total_files + 2)
+
         enc = _StreamingEncryptor(fout, aes_key, compress)
+        done = 0
         with tarfile.open(fileobj=enc, mode="w|") as tar:
-            for full, arcname in _walk_folder(input_dir):
+            for full, arcname in file_list:
                 tar.add(full, arcname=arcname)
+                done += 1
+                if progress_callback:
+                    progress_callback(done + 1, total_files + 2)
 
         total, n = enc.close()
+        if progress_callback: progress_callback(total_files + 2, total_files + 2)
 
-        # 4. 回填占位符
         fout.seek(placeholder_off)
         fout.write(struct.pack(">Q", total))
         fout.write(struct.pack(">I", n))
-
-    if progress_callback: progress_callback(2, 2)
 
 
 def _encrypt_chunked_rsa(data, out, pub_pem, max_att, flags):
