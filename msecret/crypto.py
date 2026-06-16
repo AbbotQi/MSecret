@@ -740,10 +740,6 @@ def _stream_extract_tar(tar: tarfile.TarFile, output_dir: str) -> None:
             is_inside = False
         if not is_inside:
             raise MSecretError(f"压缩包包含不安全路径: {member.name}")
-        if member.issym() or member.islnk():
-            raise MSecretError(f"压缩包包含不支持的链接: {member.name}")
-        if not (member.isfile() or member.isdir()):
-            raise MSecretError(f"压缩包包含不支持的条目: {member.name}")
         tar.extract(member, base)
         member = tar.next()
 
@@ -758,10 +754,6 @@ def _safe_extract_tar(tar: tarfile.TarFile, output_dir: str) -> None:
             is_inside = False
         if not is_inside:
             raise MSecretError(f"压缩包包含不安全路径: {member.name}")
-        if member.issym() or member.islnk():
-            raise MSecretError(f"压缩包包含不支持的链接: {member.name}")
-        if not (member.isfile() or member.isdir()):
-            raise MSecretError(f"压缩包包含不支持的条目: {member.name}")
     tar.extractall(path=base)
 
 
