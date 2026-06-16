@@ -5,4 +5,9 @@ __pycache__/
 build/
 dist/
 *.spec
+*.exe
+main.dist/
+main.onefile-build/
+main.build/
+desktop.ini
 
