@@ -1,7 +1,8 @@
 """MSecret GUI — PySide6 Qt 加解密图形界面。"""
 
-import os, shutil, subprocess, tempfile, threading, time
+import os, shutil, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QSettings
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QPalette, QPixmap, QShortcut, QKeySequence
@@ -99,18 +100,43 @@ class DropLineEdit(QLineEdit):
                 break
 
 
+class CancelError(Exception):
+    """任务被用户取消。"""
+
+
 class WorkerThread(QThread):
-    progress = Signal(int, int)
+    progress = Signal(object, object)
     finished = Signal(object)
     error_occurred = Signal(str)
+    cancelled = Signal()
 
     def __init__(self, task_fn, parent=None):
         super().__init__(parent)
         self._task_fn = task_fn
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        """请求取消当前操作。"""
+        self._cancel.set()
+        self.requestInterruption()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel.is_set()
 
     def run(self):
-        try: self.finished.emit(self._task_fn(lambda c, t: self.progress.emit(c, t)))
-        except Exception as e: self.error_occurred.emit(str(e))
+        def _progress(c, t):
+            if self._cancel.is_set():
+                raise CancelError()
+            self.progress.emit(c, t)
+
+        try:
+            result = self._task_fn(_progress)
+            if not self._cancel.is_set():
+                self.finished.emit(result)
+        except CancelError:
+            self.cancelled.emit()
+        except Exception as e:
+            self.error_occurred.emit(str(e))
 
 # ---------- 工具 ----------
 
@@ -118,6 +144,26 @@ def _hsep(): f = QFrame(objectName="sep"); f.setFrameShape(QFrame.Shape.HLine); 
 def _vsep(): f = QFrame(objectName="sep"); f.setFrameShape(QFrame.Shape.VLine); return f
 def _hint(t): return QLabel(t, objectName="hintLabel")
 def _phint(t): return QLabel(t, objectName="pathHint")
+
+
+def _resolve_icon_path() -> str | None:
+    """应用图标解析，兼容源码运行和 PyInstaller 打包后的路径。
+
+    优先级: assets/icon.ico > assets/icon.png > None (默认图标)
+    """
+    # PyInstaller 打包后的临时目录
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        root = Path(base)
+    else:
+        root = Path(__file__).resolve().parent.parent  # msecret/ → 项目根
+
+    for name in ("icon.ico", "icon.png"):
+        p = root / "assets" / name
+        if p.is_file():
+            return str(p)
+    return None
+
 
 # ---------- 主窗口 ----------
 
@@ -128,6 +174,13 @@ class MSecretWindow(QMainWindow):
         self.resize(920, 740)
         self.setMinimumSize(820, 680)
         self.setAcceptDrops(True)  # 拖拽支持
+
+        # 设置窗口与应用图标（如果有）
+        icon_path = _resolve_icon_path()
+        if icon_path:
+            app_icon = QPixmap(icon_path)
+            QApplication.instance().setWindowIcon(app_icon)
+            self.setWindowIcon(app_icon)
 
         self.private_key_pem: bytes | None = None
         self.private_key_password: str | None = None
@@ -378,7 +431,18 @@ class MSecretWindow(QMainWindow):
         br.addWidget(QPushButton("  加 密  ", objectName="encryptBtn", clicked=self._on_encrypt_file))
         br.addWidget(QPushButton("  预 览  ", clicked=self._on_preview_file))
         br.addWidget(QPushButton("  解 密  ", objectName="decryptBtn", clicked=self._on_decrypt_file))
-        layout.addLayout(br); layout.addStretch()
+        layout.addLayout(br)
+
+        # 进度条
+        pr = QHBoxLayout()
+        self._f_prog = QProgressBar(); self._f_prog.setVisible(False)
+        pr.addWidget(self._f_prog, 1)
+        self._f_prog_lbl = _hint(""); pr.addWidget(self._f_prog_lbl)
+        self._f_cancel_btn = QPushButton("取消"); self._f_cancel_btn.setVisible(False)
+        self._f_cancel_btn.setStyleSheet("QPushButton{background:#f38ba8;color:#1e1e2e;padding:4px 12px;}")
+        self._f_cancel_btn.clicked.connect(self._on_cancel_file)
+        pr.addWidget(self._f_cancel_btn)
+        layout.addLayout(pr); layout.addStretch()
         return page
 
     # ================================================================
@@ -482,6 +546,10 @@ class MSecretWindow(QMainWindow):
         self._d_prog = QProgressBar(); self._d_prog.setVisible(False)
         pr2.addWidget(self._d_prog, 1)
         self._d_prog_lbl = _hint(""); pr2.addWidget(self._d_prog_lbl)
+        self._d_cancel_btn = QPushButton("取消"); self._d_cancel_btn.setVisible(False)
+        self._d_cancel_btn.setStyleSheet("QPushButton{background:#f38ba8;color:#1e1e2e;padding:4px 12px;}")
+        self._d_cancel_btn.clicked.connect(self._on_cancel_folder)
+        pr2.addWidget(self._d_cancel_btn)
         layout.addLayout(pr2); layout.addStretch()
         return page
 
@@ -559,15 +627,15 @@ class MSecretWindow(QMainWindow):
                 # 加密文本 → Base64 输出
                 import base64
                 # 先写入临时文件再加密
-                tmp_src = tempfile.mktemp(suffix=".txt")
-                tmp_enc = tempfile.mktemp(suffix=".mse")
+                tmp_src = self._secure_temp_path(".txt")
+                tmp_enc = self._secure_temp_path(".mse")
                 try:
-                    with open(tmp_src, "w", encoding="utf-8") as f: f.write(text)
+                    with open(tmp_src, "x", encoding="utf-8") as f: f.write(text)
                     crypto.encrypt_file_password(tmp_src, tmp_enc, pw, compress=True)
                     with open(tmp_enc, "rb") as f: enc_data = f.read()
                 finally:
                     for p in [tmp_src, tmp_enc]:
-                        if os.path.exists(p): os.remove(p)
+                        self._cleanup_temp_path(p)
                 b64 = base64.b64encode(enc_data).decode("ascii")
                 self._txt_out.setPlainText(b64)
                 self._log(f"[成功] 文本已加密 ({len(text)} → {len(b64)} 字符)")
@@ -575,15 +643,15 @@ class MSecretWindow(QMainWindow):
                 # Base64 → 解密
                 import base64
                 enc_data = base64.b64decode(text.strip())
-                tmp_enc = tempfile.mktemp(suffix=".mse")
-                tmp_dec = tempfile.mktemp(suffix=".txt")
+                tmp_enc = self._secure_temp_path(".mse")
+                tmp_dec = self._secure_temp_path(".txt")
                 try:
-                    with open(tmp_enc, "wb") as f: f.write(enc_data)
+                    with open(tmp_enc, "xb") as f: f.write(enc_data)
                     crypto.decrypt_file_password(tmp_enc, tmp_dec, pw)
                     with open(tmp_dec, "r", encoding="utf-8") as f: plain = f.read()
                 finally:
                     for p in [tmp_enc, tmp_dec]:
-                        if os.path.exists(p): os.remove(p)
+                        self._cleanup_temp_path(p)
                 self._txt_out.setPlainText(plain)
                 self._log(f"[成功] 文本已解密 ({len(text)} → {len(plain)} 字符)")
             self._status("● 完成", "#a6e3a1")
@@ -1032,6 +1100,23 @@ class MSecretWindow(QMainWindow):
                 except OSError: pass
             shutil.rmtree(self._preview_dir, ignore_errors=True)
 
+    def _secure_temp_path(self, suffix: str) -> str:
+        temp_dir = tempfile.mkdtemp(prefix="msecret_")
+        return os.path.join(temp_dir, "payload" + suffix)
+
+    def _cleanup_temp_path(self, path: str | None):
+        if not path:
+            return
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+        try:
+            os.rmdir(os.path.dirname(path))
+        except OSError:
+            pass
+
     def _preview_open(self, data: bytes, name: str):
         os.makedirs(self._preview_dir, exist_ok=True)
         for sfx in [".mse", ".txt", ".png", ".zip", ".jpg"]:
@@ -1047,34 +1132,81 @@ class MSecretWindow(QMainWindow):
                              else ["xdg-open", os.path.dirname(tmp_path)])
 
     def _decrypt_folder_single_payload(self, src, dst, pwd_mode, pwd, priv_pem, cb):
-        enc = disguise.auto_detect(src)
-        if pwd_mode:
-            plaintext = crypto.decrypt_bytes_password(enc, pwd)
-        else:
-            plaintext = crypto.decrypt_bytes_rsa(enc, priv_pem, self.private_key_password)
-        if cb: cb(1, 2)
-        crypto._untar_to_folder(plaintext, dst)  # type: ignore[attr-defined]
-        if cb: cb(2, 2)
+        tmp = None
+        raw_src = src
+        if not self._is_raw_msecret_file(src):
+            tmp = self._secure_temp_path(".mse")
+            self._emit_task_stage(cb, "正在提取伪装载荷...", 0, 0)
+            disguise.extract_to_file(
+                src, tmp,
+                lambda c, t: self._emit_task_stage(cb, "正在提取伪装载荷...", c, t),
+            )
+            raw_src = tmp
+        self._emit_task_stage(
+            cb,
+            "正在派生密钥..." if pwd_mode else "正在解锁私钥...",
+            0,
+            0,
+        )
+        try:
+            if pwd_mode:
+                crypto.decrypt_folder_from_file_password(raw_src, dst, pwd, cb)
+            else:
+                crypto.decrypt_folder_from_file_rsa(raw_src, dst, priv_pem, self.private_key_password, cb)
+        finally:
+            self._cleanup_temp_path(tmp)
 
-    def _decrypt_disguised_file_to_path(self, src, dst, pwd_mode, password, private_key_pem):
-        enc = disguise.auto_detect(src)
-        if pwd_mode:
-            plaintext = crypto.decrypt_bytes_password(enc, password)
-        else:
-            plaintext = crypto.decrypt_bytes_rsa(enc, private_key_pem, self.private_key_password)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        with open(dst, "wb") as f:
-            f.write(plaintext)
+    def _decrypt_disguised_file_to_path(
+        self, src, dst, pwd_mode, password, private_key_pem,
+        progress_callback=None, stage_callback=None, private_key_loaded=None,
+    ):
+        tmp = self._secure_temp_path(".mse")
+        try:
+            self._emit_task_stage(stage_callback, "正在提取伪装载荷...", 0, 0)
+            disguise.extract_to_file(
+                src, tmp,
+                lambda c, t: self._emit_task_stage(stage_callback, "正在提取伪装载荷...", c, t),
+            )
+            self._emit_task_stage(
+                stage_callback,
+                "正在派生密钥..." if pwd_mode else "正在解锁私钥...",
+                0,
+                0,
+            )
+            if pwd_mode:
+                crypto.decrypt_file_password(tmp, dst, password, progress_callback)
+            else:
+                if private_key_loaded is not None:
+                    crypto.decrypt_file_rsa_loaded(tmp, dst, private_key_loaded, progress_callback)
+                else:
+                    crypto.decrypt_file_rsa(tmp, dst, private_key_pem, self.private_key_password, progress_callback)
+        finally:
+            self._cleanup_temp_path(tmp)
 
-    def _decrypt_file_to_path(self, src, dst, pwd_mode, password, private_key_pem):
+    def _decrypt_file_to_path(
+        self, src, dst, pwd_mode, password, private_key_pem,
+        progress_callback=None, stage_callback=None, private_key_loaded=None,
+    ):
         os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
         if self._is_raw_msecret_file(src):
+            self._emit_task_stage(
+                stage_callback,
+                "正在派生密钥..." if pwd_mode else "正在解锁私钥...",
+                0,
+                0,
+            )
             if pwd_mode:
-                crypto.decrypt_file_password(src, dst, password)
+                crypto.decrypt_file_password(src, dst, password, progress_callback)
             else:
-                crypto.decrypt_file_rsa(src, dst, private_key_pem, self.private_key_password)
+                if private_key_loaded is not None:
+                    crypto.decrypt_file_rsa_loaded(src, dst, private_key_loaded, progress_callback)
+                else:
+                    crypto.decrypt_file_rsa(src, dst, private_key_pem, self.private_key_password, progress_callback)
         else:
-            self._decrypt_disguised_file_to_path(src, dst, pwd_mode, password, private_key_pem)
+            self._decrypt_disguised_file_to_path(
+                src, dst, pwd_mode, password, private_key_pem,
+                progress_callback, stage_callback, private_key_loaded,
+            )
 
     def _is_raw_msecret_file(self, path: str) -> bool:
         try:
@@ -1184,7 +1316,12 @@ class MSecretWindow(QMainWindow):
         dk = self._dk_map.get(self._f_dis.currentText(), "none")
         sfx = disguise.get_methods().get(dk, {}).get("suffix", ".mse") or ".dat"
         if p.endswith(sfx) or p.endswith(".mse"):
-            self._f_out.setText(f"→ 解密输出: {p[:p.rfind('.')]}")
+            # 安全获取最后一个点的位置，兼容无后缀文件
+            dot = p.rfind(".")
+            if dot >= 0:
+                self._f_out.setText(f"→ 解密输出: {p[:dot]}")
+            else:
+                self._f_out.setText(f"→ 解密输出: {p}_decrypted")
         else:
             self._f_out.setText(f"→ 加密输出: {p}{sfx}")
 
@@ -1224,59 +1361,130 @@ class MSecretWindow(QMainWindow):
             pub_pem = self.public_key_pem
 
         out = (carrier + sfx) if carrier else p + sfx
-        integrity = self._f_integrity.isChecked()
         shred = self._f_shred.isChecked()
         m_name = m["name"]; embed = m.get("embed")
 
         self._status("● 正在加密...", "#89b4fa")
+        self._show_file_progress(True)
 
         def _task(cb):
-            if pwd_mode:
-                enc = crypto.encrypt_file_password_to_bytes(p, pw, max_att, compress=True, integrity=integrity)
-            else:
-                enc = crypto.encrypt_file_rsa_to_bytes(p, pub_pem, max_att, compress=True, integrity=integrity)
-            if dk == "none":
-                open(out, "wb").write(enc)
-            else:
-                embed(enc, carrier, out)  # type: ignore[arg-type]
-            cb(1, 1)
+            tmp = out if dk == "none" else self._secure_temp_path(".mse")
+            try:
+                if pwd_mode:
+                    crypto.encrypt_file_password_to_file(p, tmp, pw, max_att, compress=True, progress_callback=cb)
+                else:
+                    crypto.encrypt_file_rsa_to_file(p, tmp, pub_pem, max_att, compress=True, progress_callback=cb)
+                if dk != "none":
+                    disguise.embed_file(dk, tmp, carrier, out)
+            finally:
+                if dk != "none":
+                    self._cleanup_temp_path(tmp)
             return (p, out, m_name, shred)
 
         self._worker = WorkerThread(_task)
+        self._worker.progress.connect(self._on_file_progress)
         self._worker.finished.connect(self._on_encrypt_file_done)
-        self._worker.error_occurred.connect(lambda e: (
-            QMessageBox.critical(self, "错误", f"加密失败:\n{e}"),
-            self._log(f"[错误] 加密失败: {e}"),
-            self._status("● 加密失败", "#f38ba8")))
+        self._worker.error_occurred.connect(self._on_file_error)
+        self._worker.cancelled.connect(self._on_file_cancelled)
         self._worker.start()
 
     def _on_encrypt_file_done(self, result):
         p, out, m_name, shred = result
+        self._show_file_progress(False)
         self._log(f"[成功] 加密: {os.path.basename(p)} → {os.path.basename(out)} [{m_name}]")
         self._status("● 加密完成", "#a6e3a1")
         if shred: self._shred_original(p)
 
     def _on_decrypt_file(self):
+        """异步解密单文件：耗时 I/O 移入 WorkerThread，显示进度条。"""
         p = self._f_path.text()
         if not p: return QMessageBox.warning(self, "提示", "请先选择文件。")
         pwd_mode = self._f_mode_pwd.isChecked()
-        try:
-            out = os.path.splitext(p)[0]
-            if pwd_mode:
-                pw = self._f_pwd.text()
-                if not pw: return QMessageBox.warning(self, "提示", "请输入密码。")
-                self._decrypt_file_to_path(p, out, True, pw, None)
-            else:
-                if not self.private_key_pem: return QMessageBox.warning(self, "提示", "请先生成或加载私钥。")
-                self._decrypt_file_to_path(p, out, False, None, self.private_key_pem)
-            # UX优化：成功时不弹窗，仅日志+状态栏反馈
+        out = os.path.splitext(p)[0]
+
+        # 防御：重命名后无后缀的文件 → 输出==输入时自动追加 _decrypted
+        if os.path.normpath(out) == os.path.normpath(p):
+            out = p + "_decrypted"
+            self._log(f"[提示] 文件无识别后缀，解密输出改名: {os.path.basename(out)}")
+
+        if pwd_mode:
+            pw = self._f_pwd.text()
+            if not pw: return QMessageBox.warning(self, "提示", "请输入密码。")
+        else:
+            if not self.private_key_pem:
+                return QMessageBox.warning(self, "提示", "请先生成或加载私钥。")
+
+        # 捕获非 UI 属性（线程安全）
+        priv_pem = self.private_key_pem
+        priv_pwd = self.private_key_password
+
+        self._status("● 正在解密...", "#89b4fa")
+        self._show_file_progress(True)
+
+        def _task(cb):
+            try:
+                self._decrypt_file_to_path(p, out, pwd_mode,
+                    pw if pwd_mode else None,
+                    priv_pem,
+                    progress_callback=cb,
+                    private_key_loaded=None)
+                return ("ok", p, out)
+            except crypto.AttemptsExhaustedError as e:
+                return ("exhausted", p, str(e))
+
+        self._worker = WorkerThread(_task)
+        self._worker.progress.connect(self._on_file_progress)
+        self._worker.finished.connect(self._on_decrypt_file_done)
+        self._worker.error_occurred.connect(self._on_file_error)
+        self._worker.cancelled.connect(self._on_file_cancelled)
+        self._worker.start()
+
+    def _on_decrypt_file_done(self, result):
+        self._show_file_progress(False)
+        status, *args = result
+        if status == "ok":
+            p, out = args
             self._log(f"[成功] 解密: {os.path.basename(p)} → {os.path.basename(out)}")
             self._status("● 解密完成", "#a6e3a1")
-        except crypto.AttemptsExhaustedError:
-            self._log(f"[错误] 文件自毁: {p}"); self._status("● 文件已销毁", "#f38ba8")
-            QMessageBox.critical(self, "文件已销毁", f"解密尝试次数已耗尽!\n\n{p}")
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"解密失败:\n{e}"); self._log(f"[错误] 解密失败: {e}")
+        elif status == "exhausted":
+            p, msg = args
+            self._log(f"[错误] 文件自毁: {p}")
+            self._status("● 文件已销毁", "#f38ba8")
+            QMessageBox.critical(self, "文件已销毁", f"解密尝试次数已耗尽!\n\n{msg}")
+
+    # ---------- 文件标签页进度 / 取消 ----------
+
+    def _show_file_progress(self, visible: bool):
+        """显示或隐藏文件标签页的进度条及取消按钮。"""
+        self._f_prog.setVisible(visible)
+        self._f_prog.setValue(0)
+        self._f_prog_lbl.setText("")
+        self._f_cancel_btn.setVisible(visible)
+
+    def _on_file_error(self, msg: str):
+        """文件操作出错。"""
+        self._show_file_progress(False)
+        QMessageBox.critical(self, "错误", f"操作失败:\n{msg}")
+        self._log(f"[错误] {msg}")
+        self._status("● 操作失败", "#f38ba8")
+
+    def _on_file_cancelled(self):
+        """文件操作被用户取消。"""
+        self._show_file_progress(False)
+        self._log("[取消] 文件操作已被用户取消。")
+        self._status("● 已取消", "#fab387")
+
+    def _on_cancel_file(self):
+        """取消当前文件标签页的后台任务。"""
+        if hasattr(self, "_worker") and self._worker is not None and self._worker.isRunning():
+            self._worker.cancel()
+            self._f_prog_lbl.setText("正在取消...")
+
+    def _on_cancel_folder(self):
+        """取消当前文件夹标签页的后台任务。"""
+        if hasattr(self, "_worker") and self._worker is not None and self._worker.isRunning():
+            self._worker.cancel()
+            self._d_prog_lbl.setText("正在取消...")
 
     def _on_preview_file(self):
         """异步预览单文件 — 避免主线程阻塞。"""
@@ -1339,6 +1547,93 @@ class MSecretWindow(QMainWindow):
         self._log(f"[错误] 预览失败: {err}")
         self._status("● 密钥不匹配", "#f38ba8")
         QMessageBox.warning(self, "密钥不匹配", f"解密失败，密钥不匹配。\n\n{err}")
+
+    def _format_progress_size(self, value) -> str:
+        try:
+            size = float(value)
+        except (TypeError, ValueError):
+            return str(value)
+        units = ("B", "KiB", "MiB", "GiB", "TiB")
+        idx = 0
+        while size >= 1024 and idx < len(units) - 1:
+            size /= 1024
+            idx += 1
+        if idx == 0:
+            return f"{int(size)} {units[idx]}"
+        return f"{size:.1f} {units[idx]}"
+
+    def _emit_task_stage(self, cb, message: str, current=0, total=0):
+        if cb:
+            cb({"phase": "stage", "message": message, "current": current, "total": total}, 0)
+
+    def _emit_task_reset(self, cb, message: str = ""):
+        if cb:
+            cb({"phase": "reset", "message": message, "current": 0, "total": 0}, 0)
+
+    def _update_progress_bar(self, bar, lbl, current, total):
+        """通用进度条更新逻辑 — 供文件/文件夹标签页共用。"""
+        try:
+            current = int(current)
+            total = int(total)
+        except (TypeError, ValueError):
+            return
+        if total <= 0:
+            bar.setRange(0, 0)
+            lbl.setText(self._format_progress_size(current))
+            return
+        current = max(0, min(current, total))
+        percent = current / total if total else 0
+        is_byte_progress = total >= 1024 or current >= 1024
+        if is_byte_progress:
+            bar.setRange(0, 1000)
+            bar.setValue(int(percent * 1000))
+            lbl.setText(
+                f"{self._format_progress_size(current)} / "
+                f"{self._format_progress_size(total)}  ({percent * 100:.1f}%)"
+            )
+        else:
+            bar.setRange(0, max(total, 1))
+            bar.setValue(current)
+            lbl.setText(f"{current}/{total}  ({int(percent * 100)}%)")
+
+    def _on_task_progress(self, current, total):
+        if isinstance(current, dict):
+            phase = current.get("phase", "stage")
+            message = str(current.get("message", ""))
+            cur = current.get("current", 0)
+            tot = current.get("total", 0)
+            if phase == "reset":
+                self._d_prog.setRange(0, 1000)
+                self._d_prog.setValue(0)
+                self._d_prog_lbl.setText(message)
+                return
+            try:
+                cur = int(cur)
+                tot = int(tot)
+            except (TypeError, ValueError):
+                cur = 0
+                tot = 0
+            if tot <= 0:
+                self._d_prog.setRange(0, 0)
+                self._d_prog_lbl.setText(message)
+                return
+            cur = max(0, min(cur, tot))
+            percent = cur / tot if tot else 0
+            self._d_prog.setRange(0, 1000)
+            self._d_prog.setValue(int(percent * 1000))
+            detail = f"{percent * 100:.1f}%"
+            self._d_prog_lbl.setText(f"{message}  {detail}".strip())
+            return
+        self._update_progress_bar(self._d_prog, self._d_prog_lbl, current, total)
+
+    def _on_file_progress(self, current, total):
+        """文件标签页进度回调。"""
+        if isinstance(current, dict):
+            # 兼容伪装提取的阶段消息
+            message = str(current.get("message", ""))
+            self._f_prog_lbl.setText(message)
+            return
+        self._update_progress_bar(self._f_prog, self._f_prog_lbl, current, total)
 
     # ================================================================
     # 文件夹事件
@@ -1420,29 +1715,24 @@ class MSecretWindow(QMainWindow):
                 self._run_task(lambda cb, ma=max_att: self._enc_multi(src, dst, None, _pub, ma, dk, m, carrier, cb), "加密")
 
     def _enc_single(self, src, out, pwd_mode, max_att, dk, m, carrier, pwd, pub_pem, cb):
-        tmp = tempfile.mktemp(suffix=".mse")
+        tmp = self._secure_temp_path(".mse")
         try:
             if pwd_mode:
-                crypto.encrypt_folder_to_file_password(src, tmp, pwd, None, max_att, compress=True)
+                crypto.encrypt_folder_to_file_password(src, tmp, pwd, cb, max_att, compress=True)
             else:
-                crypto.encrypt_folder_to_file_rsa(src, tmp, pub_pem, None, max_att, compress=True)
+                crypto.encrypt_folder_to_file_rsa(src, tmp, pub_pem, cb, max_att, compress=True)
             if not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
                 raise RuntimeError("加密后临时文件为空或不存在，请检查源文件夹权限")
-            with open(tmp, "rb") as f: enc = f.read()
-            if not enc:
-                raise RuntimeError("加密数据为空")
             if dk != "none" and m.get("embed"):
                 if not callable(m.get("embed")):
                     raise RuntimeError(f"伪装方式 '{dk}' 无效")
-                m["embed"](enc, carrier, out)  # type: ignore[arg-type]
+                disguise.embed_file(dk, tmp, carrier, out)
             else:
-                open(out, "wb").write(enc)
+                disguise.embed_file("none", tmp, None, out)
         finally:
-            if os.path.exists(tmp): os.remove(tmp)
-        if cb: cb(2, 2)
+            self._cleanup_temp_path(tmp)
 
     def _enc_multi(self, src, dst, pwd, pub_pem, max_att, dk, m, carrier, cb):
-        integrity = self._d_integrity.isChecked()
         sfx = m.get("suffix", ".mse") or ".dat"
         flist = []
         for root, _, files in os.walk(src):
@@ -1453,17 +1743,52 @@ class MSecretWindow(QMainWindow):
         if total == 0:
             return []
         w = min(os.cpu_count() or 4, total, 8) if total > 1 else 1
-        results = [None] * total; lock = threading.Lock(); done = 0
+        file_sizes = [max(1, os.path.getsize(fp)) for fp, _out in flist]
+        total_bytes = max(1, sum(file_sizes))
+        progress_done = [0] * total
+        progress_lock = threading.Lock()
+        results = [None] * total
+        lock = threading.Lock()
+        if cb: cb(0, total_bytes)
+
+        def _mark_progress(idx, current):
+            if not cb:
+                return
+            try:
+                current = int(current)
+            except (TypeError, ValueError):
+                current = 0
+            with progress_lock:
+                progress_done[idx] = max(progress_done[idx], min(current, file_sizes[idx]))
+                cb(sum(progress_done), total_bytes)
 
         def _task(idx, fp, out):
             os.makedirs(os.path.dirname(out), exist_ok=True)
+            sub_cb = lambda c, _t, i=idx: _mark_progress(i, c)
             try:
-                enc = crypto.encrypt_file_password_to_bytes(fp, pwd, max_att, compress=True, integrity=integrity) if pwd \
-                      else crypto.encrypt_file_rsa_to_bytes(fp, pub_pem, max_att, compress=True, integrity=integrity)
-                if not isinstance(enc, bytes) or len(enc) == 0:
-                    raise RuntimeError(f"加密结果异常: {type(enc)}")
-                if dk != "none" and m.get("embed"): m["embed"](enc, carrier, out)  # type: ignore[arg-type]
-                else: open(out, "wb").write(enc)
+                if dk == "none":
+                    if pwd:
+                        crypto.encrypt_file_password_to_file(
+                            fp, out, pwd, max_att, compress=True, progress_callback=sub_cb
+                        )
+                    else:
+                        crypto.encrypt_file_rsa_to_file(
+                            fp, out, pub_pem, max_att, compress=True, progress_callback=sub_cb
+                        )
+                else:
+                    tmp = self._secure_temp_path(".mse")
+                    try:
+                        if pwd:
+                            crypto.encrypt_file_password_to_file(
+                                fp, tmp, pwd, max_att, compress=True, progress_callback=sub_cb
+                            )
+                        else:
+                            crypto.encrypt_file_rsa_to_file(
+                                fp, tmp, pub_pem, max_att, compress=True, progress_callback=sub_cb
+                            )
+                        disguise.embed_file(dk, tmp, carrier, out)
+                    finally:
+                        self._cleanup_temp_path(tmp)
                 return (idx, (fp, out))
             except Exception as e: return (idx, (fp, f"[加密失败] {e}"))
 
@@ -1471,8 +1796,9 @@ class MSecretWindow(QMainWindow):
             futs = {ex.submit(_task, i, fp, out): i for i, (fp, out) in enumerate(flist)}
             for _f in as_completed(futs):
                 idx, r = _f.result()
-                with lock: results[idx] = r; done += 1
-                if cb: cb(done, total)
+                _mark_progress(idx, file_sizes[idx])
+                with lock:
+                    results[idx] = r
         return results
 
     def _on_decrypt_folder(self):
@@ -1506,31 +1832,75 @@ class MSecretWindow(QMainWindow):
         self._decrypt_folder_single_payload(src, dst, pwd_mode, pwd, priv_pem, cb)
 
     def _dec_multi(self, src, dst, pwd_mode, pwd, priv_pem, cb):
-        files = crypto._collect_encrypted_files(src, dst)  # type: ignore[attr-defined]
+        self._emit_task_stage(cb, "正在扫描加密文件...", 0, 0)
+        files = crypto._collect_encrypted_files(  # type: ignore[attr-defined]
+            src,
+            dst,
+            progress_callback=lambda c, t: self._emit_task_stage(
+                cb, "正在识别加密文件...", c, t
+            ),
+        )
         total = len(files)
         if total == 0:
             return []
+        self._emit_task_stage(
+            cb,
+            "正在派生密钥..." if pwd_mode else "正在解锁私钥...",
+            0,
+            0,
+        )
         w = min(os.cpu_count() or 4, total, 8) if total > 1 else 1
-        results = []
+        progress_total = [max(1, os.path.getsize(fp)) for fp, _out in files]
+        progress_done = [0] * total
+        progress_lock = threading.Lock()
+        results = [None] * total
         lock = threading.Lock()
-        done = 0
+        key_local = threading.local()
 
-        def _task(fp, out):
+        def _loaded_private_key():
+            if pwd_mode:
+                return None
+            key = getattr(key_local, "private_key", None)
+            if key is None:
+                key = key_manager.load_private_key(priv_pem, self.private_key_password)
+                key_local.private_key = key
+            return key
+
+        def _mark_progress(idx, current, total_for_file=None):
+            if not cb:
+                return
             try:
-                self._decrypt_file_to_path(fp, out, pwd_mode, pwd, priv_pem)
-                return (fp, out)
+                current = int(current)
+            except (TypeError, ValueError):
+                current = 0
+            if total_for_file:
+                try:
+                    progress_total[idx] = max(1, int(total_for_file))
+                except (TypeError, ValueError):
+                    pass
+            with progress_lock:
+                progress_done[idx] = max(progress_done[idx], min(current, progress_total[idx]))
+                cb(sum(progress_done), max(1, sum(progress_total)))
+
+        def _task(idx, fp, out):
+            sub_cb = lambda c, t, i=idx: _mark_progress(i, c, t)
+            try:
+                self._decrypt_file_to_path(
+                    fp, out, pwd_mode, pwd, priv_pem,
+                    sub_cb, private_key_loaded=_loaded_private_key(),
+                )
+                return (idx, (fp, out))
             except Exception as e:
-                return (fp, f"[解密失败] {e}")
+                return (idx, (fp, f"[解密失败] {e}"))
 
         with ThreadPoolExecutor(max_workers=w) as ex:
-            futs = {ex.submit(_task, fp, out): (fp, out) for fp, out in files}
+            futs = {ex.submit(_task, i, fp, out): i for i, (fp, out) in enumerate(files)}
             for _f in as_completed(futs):
-                r = _f.result()
+                idx, r = _f.result()
+                _mark_progress(idx, progress_total[idx], progress_total[idx])
                 with lock:
-                    results.append(r)
-                    done += 1
-                if cb: cb(done, total)
-        return results
+                    results[idx] = r
+        return [r for r in results if r is not None]
 
     def _on_preview_folder(self):
         """异步预览打包加密的文件夹 — 避免主线程阻塞。"""
@@ -1607,20 +1977,28 @@ class MSecretWindow(QMainWindow):
     def _run_task(self, task_fn, action: str):
         self._status(f"● 正在{action}...", "#89b4fa")
         self._d_prog.setVisible(True); self._d_prog_lbl.setText("")
+        self._d_cancel_btn.setVisible(True)
         self._worker = WorkerThread(task_fn)
-        self._worker.progress.connect(lambda c, t: (
-            self._d_prog.setMaximum(t), self._d_prog.setValue(c),
-            self._d_prog_lbl.setText(f"{c}/{t}  ({int(c/t*100) if t else 0}%)")))
+        self._worker.progress.connect(self._on_task_progress)
         self._worker.finished.connect(lambda r: self._on_task_done(r, action))
         self._worker.error_occurred.connect(lambda e: (
             self._log(f"[错误] {action}失败: {e}"), QMessageBox.critical(self, "错误", e),
             self._status(f"● {action}失败", "#f38ba8"),
             self._d_prog.setVisible(False), self._d_prog_lbl.setText(""),
+            self._d_cancel_btn.setVisible(False),
             setattr(self, "_pending_folder_shred", None)))
+        self._worker.cancelled.connect(lambda: self._on_task_cancelled(action))
         self._worker.start()
+
+    def _on_task_cancelled(self, action: str):
+        self._d_prog.setVisible(False); self._d_prog.setValue(0)
+        self._d_prog_lbl.setText(""); self._d_cancel_btn.setVisible(False)
+        self._log(f"[取消] {action}已被用户取消。")
+        self._status(f"● {action}已取消", "#fab387")
 
     def _on_task_done(self, results, action: str):
         self._d_prog.setVisible(False); self._d_prog.setValue(0); self._d_prog_lbl.setText("")
+        self._d_cancel_btn.setVisible(False)
         if isinstance(results, list):
             ok = sum(1 for _, d in results if not str(d).startswith("["))
             fail = len(results) - ok
